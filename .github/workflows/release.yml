@@ -161,7 +161,11 @@ jobs:
           YIBIAO_LICENSE_PRIVATE_KEY_JWK: ${{ secrets.YIBIAO_LICENSE_PRIVATE_KEY_JWK }}
           YIBIAO_LICENSE_KEY_ID: ${{ vars.YIBIAO_LICENSE_KEY_ID || 'official-build-key-2026-01' }}
         run: |
-          if [ -z "$YIBIAO_LICENSE_PRIVATE_KEY_JWK" ]; then
+          if [ "$GITHUB_REPOSITORY" != "FB208/OpenBidKit_Yibiao" ]; then
+            unset YIBIAO_LICENSE_PRIVATE_KEY_JWK
+            export YIBIAO_LICENSE_KEY_ID="development-build-key"
+            echo "Generating unsigned build attestation for fork repository $GITHUB_REPOSITORY."
+          elif [ -z "$YIBIAO_LICENSE_PRIVATE_KEY_JWK" ]; then
             echo "YIBIAO_LICENSE_PRIVATE_KEY_JWK is required for official release builds."
             exit 1
           fi
@@ -279,7 +283,11 @@ jobs:
           YIBIAO_LICENSE_PRIVATE_KEY_JWK: ${{ secrets.YIBIAO_LICENSE_PRIVATE_KEY_JWK }}
           YIBIAO_LICENSE_KEY_ID: ${{ vars.YIBIAO_LICENSE_KEY_ID || 'official-build-key-2026-01' }}
         run: |
-          if [ -z "$YIBIAO_LICENSE_PRIVATE_KEY_JWK" ]; then
+          if [ "$GITHUB_REPOSITORY" != "FB208/OpenBidKit_Yibiao" ]; then
+            unset YIBIAO_LICENSE_PRIVATE_KEY_JWK
+            export YIBIAO_LICENSE_KEY_ID="development-build-key"
+            echo "Generating unsigned build attestation for fork repository $GITHUB_REPOSITORY."
+          elif [ -z "$YIBIAO_LICENSE_PRIVATE_KEY_JWK" ]; then
             echo "YIBIAO_LICENSE_PRIVATE_KEY_JWK is required for official release builds."
             exit 1
           fi
