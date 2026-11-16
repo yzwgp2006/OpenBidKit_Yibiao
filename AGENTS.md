@@ -2,7 +2,7 @@
 
 ## 范围
 - 当前有效产品代码在 `client/`。
-- `analytics/` 是独立 Cloudflare Worker API 与 Dashboard：除埋点采集、聚合和查看外，也承载客户端公告、更新日志、资源、插件、模型信息、许可证和 Agent 失败诊断等在线服务；修改上述在线服务协议时同步检查两端。
+- `analytics/` 是独立 Cloudflare Worker API 与 Dashboard：除埋点采集、聚合和查看外，也承载客户端公告、更新日志、资源、插件、按需下载的依赖、模型信息、许可证和 Agent 失败诊断等在线服务；修改上述在线服务协议时同步检查两端。
 
 ## Client
 - 开发 `client/` 前以及初次对话时，必须先完整阅读 `client/开发说明.md`，保持框架风格一致性。
@@ -36,7 +36,7 @@
 ## 聚焦验证
 - 改 Renderer/TypeScript：`cd client; npm run build`。
 - 改 Electron Main/preload：先在 `client/` 下运行 `node --check electron\preload.cjs` 或对应 `.cjs` 文件，再跑 `npm run build`；涉及窗口/IPC 还要 `npm run dev` 手动打开验证。
-- 改 SQLite Store、migration 或 native 模块：增加 `npm run smoke:electron-native`；有对应 `*.test.cjs` 时用 `node --test <test-file>` 定向执行。
+- 改 SQLite Store、migration 或 native 模块：增加 `npm run smoke:electron-native`。
 - 改依赖：`cd client; npm audit`。
 - `npm run build` 可能只有既有 chunk 体积警告；不要把它当失败，除非命令退出非 0。
 

@@ -2,11 +2,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { getOfficialApiSessionFilePath, getOfficialRechargeQrCachePath } = require('../utils/paths.cjs');
 const { fetchWithRedirect } = require('../utils/fetchWithRedirect.cjs');
-const { SERVICE_BASE_URL } = require('./officialApi.cjs');
 
-const API_BASE_URL = `${SERVICE_BASE_URL}/anonymous/yibiao/open`;
-const RECHARGE_BASE_URL = `${SERVICE_BASE_URL}/anonymous/yibiao/recharge`;
-const TEAM_RECHARGE_BASE_URL = `${SERVICE_BASE_URL}/yibiao/recharge`;
+const SERVICE_BASE_URL = 'https://v3.yibiao.pro/qhp-yibiao';
+const OPEN_PATH = '/anonymous/yibiao/open';
+const RECHARGE_PATH = '/anonymous/yibiao/recharge';
+const API_KEY_NAME = '易标开源版';
+// 匿名令牌只返回字符串，有效期由服务端固定为 900 秒。
+const ANONYMOUS_TOKEN_LIFETIME = 900 * 1000;
 const PAGE_SIZE = 5;
 const EMAIL_REFRESH_INTERVAL = 60 * 60 * 1000;
 const QR_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
@@ -24,21 +26,36 @@ function writeJsonAtomic(filePath, value) {
   }
 }
 
-function amountYuan(fen) {
-  const value = BigInt(fen);
-  return `${value / 100n}.${String(value % 100n).padStart(2, '0')}`;
+// 服务端时间为 yyyy-MM-dd HH:mm:ss 本地时间。
+function parseServerTime(value) {
+  return Date.parse(String(value).replace(' ', 'T'));
 }
 
-function orderView(order) {
-  return { ...order, id: String(order.id), sourceSubjectId: String(order.sourceSubjectId),
-    settledSubjectId: order.settledSubjectId == null ? null : String(order.settledSubjectId),
-    rechargePoint: String(order.rechargePoint), amountYuan: amountYuan(order.payAmountFen), qrCode: null };
+// 服务端分页对象的数字可能以字符串传输，统一转为页面使用的数字。
+function readPage(data, label) {
+  const current = Number(data?.current);
+  const size = Number(data?.size);
+  const total = Number(data?.total);
+  if (!Array.isArray(data?.records) || !Number.isSafeInteger(current) || current < 1
+    || !Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(total) || total < 0) {
+    throw new Error(`官方${label}接口返回的分页数据不完整，请重试`);
+  }
+  return { records: data.records, current, size, total };
 }
 
-function pageQuery({ page, sourceAccountId }) {
-  const query = new URLSearchParams({ offset: String((page - 1) * PAGE_SIZE), limit: String(PAGE_SIZE + 1) });
-  if (sourceAccountId) query.set('sourceAccountId', sourceAccountId);
-  return query;
+// 订单只向页面暴露展示字段，金额和点数保留服务端字符串精度。
+function toOrderView(order, qrCode = null) {
+  return {
+    orderNo: order.orderNo,
+    productName: order.productNameSnapshot || '自定义充值',
+    payAmountFen: String(order.payAmountFen),
+    rechargePoint: String(order.rechargePoint),
+    status: order.status,
+    refundStatus: order.refundStatus,
+    createTime: order.createTime,
+    paidTime: order.paidTime || null,
+    qrCode,
+  };
 }
 
 // 管理官方账户会话；所有身份变更在 Main 中串行执行，令牌不发送给页面。
@@ -70,8 +87,6 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
   let refreshingBalance = null;
   let qrCodes = [];
   let qrCleanupTimer = null;
-  let balanceRevision = 0;
-  const settlementTimers = new Map();
 
   // 仅返回页面需要的账户展示状态。
   function getState() {
@@ -81,16 +96,10 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
       clientId,
       identityType: account ? session.kind : null,
       error: apiKeyError || sessionError,
-      email: account ? session.email || null : null,
+      email: account?.email || null,
       accountId: account?.accountId || null,
       availablePoint: account?.availablePoint ?? null,
-      subjectId: account?.subjectId ?? null,
-      teamName: account?.teamName ?? null,
-      isTeamAdmin: account?.isTeamAdmin === true,
-      netRechargePoint: account?.netRechargePoint ?? null,
-      totalConsumePoint: account?.totalConsumePoint ?? null,
-      balanceRevision,
-      sources: account?.sources?.map(({ sourceAccountId }) => ({ sourceAccountId: String(sourceAccountId) })) || [],
+      sources: account?.sources || [],
     };
   }
 
@@ -127,9 +136,9 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     }
   }
 
-  // 保留上限是本地清理规则，不代表微信二维码的有效期。
+  // 保留上限是本地清理规则，不代表微信二维码的有效期；没有订单号的旧版缓存一并清除。
   function pruneQrCodes() {
-    const retained = qrCodes.filter((item) => Date.now() - item.cachedAt < QR_CACHE_MAX_AGE);
+    const retained = qrCodes.filter((item) => item.orderNo && Date.now() - item.cachedAt < QR_CACHE_MAX_AGE);
     if (retained.length === qrCodes.length) return;
     qrCodes = retained;
     saveQrCodes();
@@ -145,31 +154,42 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
 
   // 失效会话停止刷新，并静默回到未登录状态。
   function clearSession(message = '') {
-    settlementTimers.forEach(clearTimeout);
-    settlementTimers.clear();
     resetOrderTracking();
     clearTimeout(refreshTimer);
     refreshTimer = null;
     refreshAt = 0;
     session = null;
-    configStore.save({ official_api_version: 4, text_model_profiles: { official: { api_key: '' } } });
     sessionError = message;
-    apiKeyError = '';
     loading = false;
     publish();
     fs.rmSync(sessionFile, { force: true });
   }
 
+  // 会话失效：邮箱身份回到未登录；匿名身份标记过期，并立即用 clientId 重新登录。
+  function expireSession() {
+    if (session?.kind !== 'anonymous') {
+      clearSession('登录已失效，请重新登录官方账户');
+      return;
+    }
+    // 已在恢复中时沿用已安排的重试。
+    if (!session.expiresAt) return;
+    session = { ...session, expiresAt: 0 };
+    loading = true;
+    publish();
+    scheduleRefresh(0);
+  }
+
   // 官方接口统一响应解析；网络异常可在当前令牌有效期内重试。
-  async function request(endpoint, { body, authenticated = false, method = 'POST', baseUrl = API_BASE_URL } = {}) {
+  async function request(endpoint, { body, rawBody, authenticated = false, method = 'POST' } = {}) {
     const remaining = session ? session.expiresAt - Date.now() : 0;
     if (authenticated && remaining <= 0) {
-      clearSession('登录已失效，请重新登录官方账户');
-      throw new Error('请先登陆官方账户');
+      const anonymous = session?.kind === 'anonymous';
+      expireSession();
+      throw new Error(anonymous ? '官方账户正在重新连接，请稍后重试' : '请先登陆官方账户');
     }
     const headers = { 'Content-Type': 'application/json' };
     if (authenticated) {
-      if (session.kind === 'email') headers.Authorization = `Bearer ${session.token}`;
+      if (session.kind === 'email') headers.Authorization = `${session.tokenHeader || 'Bearer '}${session.token}`;
       else headers['X-Yibiao-Open-Token'] = session.token;
     }
     const signal = AbortSignal.any([
@@ -179,24 +199,20 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     let response;
     try {
       // 服务端以 307 跳转到实际入口，需保留鉴权头。
-      response = await fetchWithRedirect(`${baseUrl}${endpoint}`, {
+      response = await fetchWithRedirect(`${SERVICE_BASE_URL}${endpoint}`, {
         method,
         headers,
-        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(rawBody ? { body: rawBody } : body ? { body: JSON.stringify(body) } : {}),
         signal,
       }, fetchImpl);
     } catch (error) {
       throw Object.assign(new Error('暂时无法连接官方账户服务，请稍后重试', { cause: error }), { retryable: true });
     }
     // 认证失效以 HTTP 状态为准，即使错误正文不是 JSON 也应退出失效会话。
-    if (authenticated && response.status === 401) clearSession('登录已失效，请重新登录官方账户');
+    if (authenticated && response.status === 401) expireSession();
     let result;
     try {
-      // V4 的 Long 编号与点数即使以 JSON 数字返回，也不能经过 JS 浮点数舍入。
-      result = JSON.parse(await response.text(), (_key, value, context) => (
-        typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)
-          ? context.source : value
-      ));
+      result = await response.json();
     } catch (error) {
       throw Object.assign(new Error('官方账户响应读取失败，请稍后重试', { cause: error }), {
         retryable: response.status >= 500 || error instanceof TypeError,
@@ -204,30 +220,25 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     }
     if (closed) throw new Error('官方账户服务已关闭');
     if (!response.ok || !result || (result.code !== 0 && result.code !== 200)) {
-      throw Object.assign(new Error(result?.msg || result?.errorMsg || `官方账户请求失败（${response.status}）`), { retryable: response.status >= 500 });
+      throw Object.assign(new Error(result?.msg || `官方账户请求失败（${response.status}）`), { retryable: response.status >= 500 });
     }
     return result.data;
   }
 
-  // 邮箱身份读取成员可用列表；优先复用同名 Key，仅匿名账户或团队管理员可在空列表时创建。
+  // 列表按创建时间倒序返回；复用最新有效同名 Key，没有则在开放入口创建并立即保存。
   async function syncApiKey() {
     try {
-      const isEmail = session.kind === 'email';
-      const keyOptions = isEmail ? { baseUrl: `${SERVICE_BASE_URL}/yibiao` } : {};
-      const keys = await request(isEmail ? '/api-keys/available' : '/api-keys', { ...keyOptions, method: 'GET', authenticated: true });
+      // 邮箱身份默认是团队管理员，Key 属于当前团队；匿名身份管理个人 Key。
+      const keys = await request(session?.kind === 'email' ? '/yibiao/api-keys' : `${OPEN_PATH}/api-keys`, { method: 'GET', authenticated: true });
       if (!Array.isArray(keys)) throw new Error('API Key 列表格式不正确');
-      const available = isEmail ? keys : keys.filter((item) => item.status === 'ACTIVE'
-        && (!item.expireTime || Date.parse(item.expireTime) > Date.now()));
-      let key = available.find((item) => item.name === '易标开源版') || available[0];
-      if (!key) {
-        if (session.kind === 'email' && !session.account?.isTeamAdmin) throw new Error('当前团队没有可用 API Key，请联系团队管理员创建');
-        key = await request('/api-keys', { ...keyOptions, body: { name: '易标开源版' }, authenticated: true });
-      }
+      const key = keys.find((item) => item.name === API_KEY_NAME && item.status === 'ACTIVE'
+        && (!item.expireTime || parseServerTime(item.expireTime) > Date.now()))
+        || await request(`${OPEN_PATH}/api-keys`, { body: { name: API_KEY_NAME }, authenticated: true });
       if (typeof key?.keyValue !== 'string' || !key.keyValue.trim()) throw new Error('接口未返回完整 API Key');
-      configStore.save({ official_api_version: 4, text_model_profiles: { official: { api_key: key.keyValue } } });
+      configStore.save({ text_model_profiles: { official: { api_key: key.keyValue } } });
       apiKeyError = '';
     } catch (error) {
-      apiKeyError = `获取官方 API Key 失败：${error.message}`;
+      apiKeyError = '获取官方 API Key 失败，请重启软件或重新登录';
       throw new Error(apiKeyError, { cause: error });
     } finally {
       loading = false;
@@ -246,27 +257,16 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     refreshTimer.unref?.();
   }
 
-  // 接收服务端签发的新令牌，立即保存并按有效期的 80% 安排刷新。
+  // 接收服务端签发的新匿名令牌，立即保存并按有效期的 80% 安排刷新。
   function acceptAnonymousToken(token, account = session?.account || null) {
-    // yb1 载荷最后一项为签发秒数，服务端有效期固定 15 分钟；这里只用于安排刷新。
-    const fields = typeof token === 'string' ? Buffer.from(token.split('.')[1] || '', 'base64url').toString('utf-8').split(':') : [];
-    const expiresAt = (Number(fields[5]) + 900) * 1000;
-    const lifetime = expiresAt - Date.now();
-    if (!token?.startsWith('yb1.') || fields.length !== 6 || !Number.isFinite(lifetime) || lifetime <= 0) {
-      throw new Error('官方账户接口未返回有效令牌');
-    }
-    persist({
-      token,
-      kind: 'anonymous',
-      expiresAt,
-      account,
-    });
+    if (typeof token !== 'string' || !token) throw new Error('官方账户接口未返回有效令牌');
+    persist({ token, kind: 'anonymous', expiresAt: Date.now() + ANONYMOUS_TOKEN_LIFETIME, account });
     sessionError = '';
-    scheduleRefresh(lifetime * 0.8);
+    scheduleRefresh(ANONYMOUS_TOKEN_LIFETIME * 0.8);
   }
 
   // 邮箱响应使用 QHP JWT；读取 exp 安排本机到期检查，签名与权限由服务端验证。
-  function acceptEmailLogin(login, email = session?.email, account = session?.account) {
+  function acceptEmailLogin(login, account = session?.account) {
     let expiresAt;
     try {
       expiresAt = Number(JSON.parse(Buffer.from(login.token.split('.')[1], 'base64url').toString('utf-8')).exp) * 1000;
@@ -274,31 +274,20 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
       throw new Error('官方账户接口未返回有效的邮箱登录令牌');
     }
     if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('邮箱登录令牌已过期，请重新登录');
-    persist({ kind: 'email', token: login.token, expiresAt, email, account });
+    persist({ kind: 'email', token: login.token, tokenHeader: login.tokenHeader || 'Bearer ', expiresAt, account });
     sessionError = '';
     scheduleRefresh(Math.min(EMAIL_REFRESH_INTERVAL, expiresAt - Date.now()));
   }
 
-  // 保存账户展示字段，余额保留服务端字符串精度。
-  async function readAccount() {
-    const account = await request('/account', { method: 'GET', authenticated: true });
-    let team = null;
-    if (session.kind === 'email') {
-      const teams = await request('/yibiao/team/mine', { method: 'GET', authenticated: true, baseUrl: SERVICE_BASE_URL });
-      team = teams.find((item) => String(item.tenantId) === String(account.subjectId));
-    }
-    return { ...account, teamName: team?.name || null, isTeamAdmin: team?.isAdmin === true };
-  }
-
+  // 保存账户展示字段；服务端不返回邮箱，沿用登录时保存的邮箱。
   function acceptAccount(account) {
-    persist({ ...session, account: { ...account,
+    persist({ ...session, account: {
+      email: session.account?.email || null,
       accountId: account.accountId == null ? null : String(account.accountId),
-      subjectId: String(account.subjectId),
-      availablePoint: String(account.availablePoint),
-      netRechargePoint: String(account.netRechargePoint),
-      totalConsumePoint: String(account.totalConsumePoint),
+      subjectKey: `${account.subjectType}:${account.subjectId}`,
+      availablePoint: account.availablePoint == null ? null : String(account.availablePoint),
+      sources: (account.sources || []).map((item) => ({ sourceAccountId: String(item.sourceAccountId), merged: item.mergedToAccountId != null })),
     } });
-    balanceRevision++;
     loading = false;
     sessionError = '';
     publish();
@@ -313,23 +302,26 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
       sessionError = error.message;
       scheduleRefresh(Math.min(error.retryable ? 30000 : session.kind === 'email' ? EMAIL_REFRESH_INTERVAL : remaining * 0.8, remaining));
       publish();
+    } else if (session?.kind === 'anonymous') {
+      sessionError = error.message;
+      expireSession();
     } else {
       clearSession(sessionError || error.message);
     }
   }
 
-  // 刷新现有会话，并同步查询最新账户邮箱和余额。
+  // 刷新现有会话，并同步查询最新账户余额和来源。
   async function refreshSession() {
     try {
       if (!session || session.expiresAt <= Date.now()) {
-        clearSession('登录已失效，请重新登录官方账户');
+        if (session?.kind === 'anonymous') await loginAnonymous();
+        else clearSession('登录已失效，请重新登录官方账户');
         return;
       }
-      if (session.kind === 'email') acceptEmailLogin(await request('/openUser/refresh-token', { method: 'GET', authenticated: true, baseUrl: SERVICE_BASE_URL }));
-      else acceptAnonymousToken(await request('/tokens/refresh', { authenticated: true }));
-      acceptAccount(await readAccount());
+      if (session.kind === 'email') acceptEmailLogin(await request('/openUser/refresh-token', { method: 'GET', authenticated: true }));
+      else acceptAnonymousToken(await request(`${OPEN_PATH}/tokens/refresh`, { authenticated: true }));
+      acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
       if (!orderTrackingStarted) beginOrderTracking();
-      if (apiKeyError) await syncApiKey();
       return true;
     } catch (error) {
       handleAutomaticFailure(error);
@@ -349,7 +341,26 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     }
   }
 
-  // 邮箱会话启动时刷新；匿名会话每次启动重新注册，不使用缓存令牌续期。
+  // 匿名身份以 clientId 为凭据：启动和令牌失效时重新登录；网络或服务故障保持加载状态，30 秒后重试。
+  async function loginAnonymous() {
+    loading = true;
+    publish();
+    try {
+      acceptAnonymousToken(await request(`${OPEN_PATH}/clients/login`, { body: { clientId } }));
+      acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
+      beginOrderTracking();
+      await syncApiKey();
+    } catch (error) {
+      if (closed) return;
+      sessionError = error.message;
+      if (!error.retryable) loading = false;
+      // 统一安排下一次尝试，同时替换失败过程中安排的立即恢复，避免无间隔循环。
+      scheduleRefresh(error.retryable ? 30000 : ANONYMOUS_TOKEN_LIFETIME * 0.8);
+      publish();
+    }
+  }
+
+  // 邮箱会话启动时刷新；匿名会话每次启动重新登录，不使用缓存令牌续期。
   function start() {
     if (startPromise) return startPromise;
     powerMonitor.on('resume', handleResume);
@@ -363,19 +374,16 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
       scheduleQrCleanup();
       try {
         clientId = configStore.load().analytics_client_id;
-        configStore.save({ official_api_version: 4, text_model_profiles: { official: { api_key: '' } } });
         publish();
         if (fs.existsSync(sessionFile)) session = JSON.parse(fs.readFileSync(sessionFile, 'utf-8'));
         if (session?.kind === 'email') {
           if (await refreshSession()) await syncApiKey();
           return;
         }
-        session = null;
+        // 不保存的占位会话：启动登录失败后，重试和休眠唤醒仍按匿名身份恢复。
+        session = { kind: 'anonymous', expiresAt: 0, account: null };
         fs.rmSync(sessionFile, { force: true });
-        acceptAnonymousToken(await request('/clients/login', { body: { clientId } }));
-        acceptAccount(await readAccount());
-        beginOrderTracking();
-        await syncApiKey();
+        await loginAnonymous();
       } catch (error) {
         handleAutomaticFailure(error);
       }
@@ -385,37 +393,33 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
 
   // 验证码只提交邮箱和用途，不携带 Client 身份或已有凭据。
   function sendEmailCode({ email, purpose }) {
-    return enqueue(() => request('/email-codes', { body: { email, purpose } }));
+    return enqueue(() => request(`${OPEN_PATH}/email-codes`, { body: { email, purpose } }));
   }
 
-  // 使用邮箱验证码登录，保存该响应中的账户及新令牌。
+  // 使用邮箱验证码登录，保存新令牌后查询该账户；Key 同步不因账户查询失败而跳过。
   function loginWithEmail({ email, code }) {
     return enqueue(async () => {
-      const result = await request('/email/login', { body: { email, code } });
-      resetOrderTracking();
-      settlementTimers.forEach(clearTimeout);
-      settlementTimers.clear();
-      configStore.save({ official_api_version: 4, text_model_profiles: { official: { api_key: '' } } });
-      acceptEmailLogin(result, email, null);
-      acceptAccount(await readAccount());
+      acceptEmailLogin(await request(`${OPEN_PATH}/email/login`, { body: { email, code } }), { email });
       beginOrderTracking();
-      await syncApiKey();
+      try {
+        acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
+      } finally {
+        await syncApiKey();
+      }
       return getState();
     });
   }
 
-  // 绑定邮箱可能合并账户，必须立即替换旧令牌及账户信息。
+  // 绑定邮箱会把匿名资产迁入默认团队，必须立即替换旧令牌及账户信息；Key 同步不因账户查询失败而跳过。
   function bindEmail({ email, code }) {
     return enqueue(async () => {
-      const result = await request('/email/bind', { body: { email, code }, authenticated: true });
-      resetOrderTracking();
-      settlementTimers.forEach(clearTimeout);
-      settlementTimers.clear();
-      configStore.save({ official_api_version: 4, text_model_profiles: { official: { api_key: '' } } });
-      acceptEmailLogin(result, email, null);
-      acceptAccount(await readAccount());
+      acceptEmailLogin(await request(`${OPEN_PATH}/email/bind`, { body: { email, code }, authenticated: true }), { email });
       beginOrderTracking();
-      await syncApiKey();
+      try {
+        acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
+      } finally {
+        await syncApiKey();
+      }
       return getState();
     });
   }
@@ -424,84 +428,53 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
   function refreshBalance() {
     if (refreshingBalance) return refreshingBalance;
     refreshingBalance = enqueue(async () => {
-      acceptAccount(await readAccount());
-      if (apiKeyError) await syncApiKey();
+      acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
       return getState();
     }).finally(() => { refreshingBalance = null; });
     return refreshingBalance;
   }
 
-  // 扣点异步入账；合并批量生成的通知并有限次回读，不以生成成功冒充扣点已完成。
-  function notifyAiCompleted(apiKey) {
-    if (closed || !session || apiKey !== configStore.load().text_model_profiles.official.api_key) return;
-    const identity = `${session.kind}:${session.account?.subjectId}`;
-    for (const delay of [500, 3000, 10000]) {
-      if (delay !== 10000 && settlementTimers.has(delay)) continue;
-      clearTimeout(settlementTimers.get(delay));
-      const timer = setTimeout(() => {
-        settlementTimers.delete(delay);
-        if (closed || `${session?.kind}:${session?.account?.subjectId}` !== identity) return;
-        void refreshBalance().catch(() => undefined);
-      }, delay);
-      settlementTimers.set(delay, timer);
-      timer.unref?.();
-    }
-  }
-
-  // 兑换成功后查询当前团队余额。
-  function redeemCode(input) {
+  // 兑换只接受邮箱登录凭据；同一用户和团队重复提交时服务端返回首次成功记录。
+  function redeemCode({ code }) {
     return enqueue(async () => {
-      const result = await request('/yibiao/redeem', { baseUrl: SERVICE_BASE_URL, body: input, authenticated: true });
+      const result = await request('/yibiao/redeem', { body: { code }, authenticated: true });
       balanceNeedsRefresh = true;
       balanceRetryAt = 0;
       await refreshPaidBalance();
       scheduleOrderCheck();
-      return { pointValue: String(result.pointValue) };
+      return { redeemedPoint: String(result.pointValue) };
     });
   }
 
-  // 提交一次开票申请，沿用当前账户的认证请求，不自动重发。
-  function createInvoiceApplication({ orderNo, ...body }) {
-    return enqueue(() => request(`/orders/${encodeURIComponent(orderNo)}/invoice`, {
-      baseUrl: TEAM_RECHARGE_BASE_URL, body, authenticated: true,
-    }));
-  }
-
+  // 查询单笔订单的开票申请；没有申请时返回 null。
   function getInvoiceApplication(orderNo) {
-    return enqueue(() => request(`/orders/${encodeURIComponent(orderNo)}/invoice`, {
-      baseUrl: TEAM_RECHARGE_BASE_URL, method: 'GET', authenticated: true,
-    }));
-  }
-
-  function getRefunds(orderNo) {
-    return enqueue(() => request(`/orders/${encodeURIComponent(orderNo)}/refunds`, {
-      baseUrl: TEAM_RECHARGE_BASE_URL, method: 'GET', authenticated: true,
-    }));
-  }
-
-  // 退款只显式提交一次，结果未确认时也重查原订单及余额，不自动重发。
-  function createRefund(orderNo) {
     return enqueue(async () => {
-      try {
-        return await request(`/orders/${encodeURIComponent(orderNo)}/refunds`, {
-          baseUrl: TEAM_RECHARGE_BASE_URL, authenticated: true,
-        });
-      } finally {
-        balanceNeedsRefresh = true;
-        balanceRetryAt = 0;
-        try { await readRechargeOrder(orderNo); } catch { orderRetryAt = Date.now() + 30000; }
-        await refreshPaidBalance();
-        scheduleOrderCheck();
-      }
+      const application = await request(`/yibiao/recharge/orders/${orderNo}/invoice`, { method: 'GET', authenticated: true });
+      return application ? {
+        status: application.status,
+        mailStatus: application.mailStatus,
+        rejectReason: application.rejectReason || null,
+        version: Number(application.version),
+      } : null;
     });
   }
 
-  // 使用当前开放令牌查询商品，仅返回页面展示字段，不持久化商品列表。
+  // 提交或在驳回后重新提交一次开票申请，沿用当前账户的认证请求，不自动重发。
+  function createInvoiceApplication({ orderNo, ...input }) {
+    return enqueue(async () => {
+      await request(`/yibiao/recharge/orders/${orderNo}/invoice`, { body: input, authenticated: true });
+    });
+  }
+
+  // 使用当前令牌查询套餐，仅返回页面展示字段，不持久化套餐列表。
   function getRechargeOptions() {
     return enqueue(async () => {
-      const options = await request('/products', { baseUrl: RECHARGE_BASE_URL, method: 'GET', authenticated: true });
-      return options.map(({ id, name, payAmountFen, rechargePoint }) => ({
-        id: String(id), name, amountYuan: amountYuan(payAmountFen), rechargePoint: String(rechargePoint),
+      const products = await request(`${RECHARGE_PATH}/products`, { method: 'GET', authenticated: true });
+      return products.map(({ id, name, payAmountFen, rechargePoint }) => ({
+        id: String(id),
+        name,
+        payAmountFen: String(payAmountFen),
+        rechargePoint: String(rechargePoint),
       }));
     });
   }
@@ -540,26 +513,24 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     orderTimer.unref?.();
   }
 
-  // 广播服务端状态；支付成功或关单后立即清除当前账户的二维码。
-  function recordOrder(order) {
-    const previous = orderStatuses.get(order.orderNo);
-    if ((order.status === 'PAID' && previous?.status !== 'PAID')
-      || (previous && previous.refundStatus !== order.refundStatus)) balanceNeedsRefresh = true;
-    orderStatuses.set(order.orderNo, { status: order.status, refundStatus: order.refundStatus });
-    if (order.status === 'WAITING' || order.refundStatus === 'PENDING') pendingOrders.add(order.orderNo);
-    else pendingOrders.delete(order.orderNo);
-    if (order.status !== 'WAITING') {
-      const retained = qrCodes.filter((item) => item.orderNo !== order.orderNo);
+  // 广播服务端状态，created 只标记本机刚创建的订单；支付成功或关单后立即清除当前账户的二维码。
+  function recordOrder(order, created = false) {
+    if (order.status === 'PAID' && orderStatuses.get(order.orderNo) !== 'PAID') balanceNeedsRefresh = true;
+    orderStatuses.set(order.orderNo, order.status);
+    if (order.status === 'WAITING') pendingOrders.add(order.orderNo);
+    else {
+      pendingOrders.delete(order.orderNo);
+      const retained = qrCodes.filter((item) => item.subjectKey !== session.account.subjectKey || item.orderNo !== order.orderNo);
       if (retained.length !== qrCodes.length) { qrCodes = retained; saveQrCodes(); }
     }
-    orderListeners.forEach((listener) => listener({ ...order, qrCode: null }));
+    orderListeners.forEach((listener) => listener(toOrderView(order), created));
   }
 
   // 确认成功后立即查询余额；查询失败只重试余额，不回退支付状态。
   async function refreshPaidBalance() {
     if (!balanceNeedsRefresh || !session || closed || Date.now() < balanceRetryAt) return;
     try {
-      acceptAccount(await readAccount());
+      acceptAccount(await request(`${OPEN_PATH}/account`, { method: 'GET', authenticated: true }));
       balanceNeedsRefresh = false;
       balanceRetryAt = 0;
     } catch {
@@ -568,36 +539,20 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     }
   }
 
-  // 列表以服务端为准，同时恢复其中尚未完成的订单。
-  async function readRechargeOrders(query = { page: 1 }) {
-    const items = await request(`/orders?${pageQuery(query)}`, { baseUrl: RECHARGE_BASE_URL, method: 'GET', authenticated: true });
-    const orders = items.slice(0, PAGE_SIZE).map(orderView);
-    orders.forEach(recordOrder);
-    await refreshPaidBalance();
-    return { records: orders, current: query.page, size: PAGE_SIZE, hasMore: items.length > PAGE_SIZE };
-  }
-
-  // 重启后分页恢复本人所有来源的未完订单，不把列表第一页当作全部订单。
-  async function restoreOrderTracking() {
-    const sources = [null, ...(session.kind === 'email' ? session.account.sources.map((item) => item.sourceAccountId) : [])];
-    for (const sourceAccountId of sources) {
-      for (let offset = 0; ; offset += 100) {
-        const query = new URLSearchParams({ offset: String(offset), limit: '100' });
-        if (sourceAccountId) query.set('sourceAccountId', String(sourceAccountId));
-        const orders = await request(`/orders?${query}`, { baseUrl: RECHARGE_BASE_URL, method: 'GET', authenticated: true });
-        orders.forEach((order) => recordOrder(orderView(order)));
-        if (orders.length < 100) break;
-      }
-    }
+  // 列表以服务端为准，同时恢复其中尚未完成的订单；后台恢复只读当前主体第一页。
+  async function readRechargeOrders({ current = 1, size = 20, sourceAccountId = '' } = {}) {
+    const query = new URLSearchParams({ current: String(current), size: String(size) });
+    if (sourceAccountId) query.set('sourceAccountId', sourceAccountId);
+    const page = readPage(await request(`${RECHARGE_PATH}/orders?${query}`, { method: 'GET', authenticated: true }), '订单');
+    page.records.forEach((order) => recordOrder(order));
     reloadOrders = false;
     await refreshPaidBalance();
+    return page;
   }
 
-  // 手动查询和后台确认走同一路径，成功状态必定触发余额查询。
-  async function readRechargeOrder(orderNo, refresh = false) {
-    const order = orderView(await request(`/orders/${encodeURIComponent(orderNo)}${refresh ? '/refresh' : ''}`, {
-      baseUrl: RECHARGE_BASE_URL, method: refresh ? 'POST' : 'GET', authenticated: true,
-    }));
+  // 手动查询和后台确认走同一路径，只查本地订单，成功状态必定触发余额查询。
+  async function readRechargeOrder(orderNo) {
+    const order = await request(`${RECHARGE_PATH}/orders/${orderNo}`, { method: 'GET', authenticated: true });
     recordOrder(order);
     await refreshPaidBalance();
     return order;
@@ -605,12 +560,12 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
 
   // 关闭页面仍确认支付；断网后 30 秒重试，到期停止。
   async function checkOrders() {
-    if (!session || session.expiresAt <= Date.now()) { clearSession('登录已失效，请重新登录官方账户'); return; }
+    if (!session || session.expiresAt <= Date.now()) { expireSession(); return; }
     orderRetryAt = 0;
     try {
-      if (reloadOrders) await restoreOrderTracking();
+      if (reloadOrders) await readRechargeOrders();
       else {
-        for (const id of [...pendingOrders]) await readRechargeOrder(id);
+        for (const orderNo of [...pendingOrders]) await readRechargeOrder(orderNo);
         await refreshPaidBalance();
       }
     } catch {
@@ -621,19 +576,19 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
   }
 
   // 创建只执行一次；失败后查询列表确认可能已落库的订单，不自动重发下单。
-  function createRechargeOrder(input) {
+  function createRechargeOrder({ productId }) {
     if (creatingOrder) return creatingOrder;
     creatingOrder = enqueue(async () => {
       try {
-        const created = await request('/orders', { baseUrl: RECHARGE_BASE_URL, body: input, authenticated: true });
-        const order = { ...orderView(created.order), qrCode: created.qrCode || null };
-        if (order.status === 'WAITING' && order.qrCode) {
-          qrCodes.push({ orderNo: order.orderNo, qrCode: order.qrCode, cachedAt: Date.now() });
+        // 服务端只接受 JSON 整数，雪花 ID 直接写入请求体，不经过 Number 转换。
+        const { order, qrCode } = await request(`${RECHARGE_PATH}/orders`, { rawBody: `{"productId":${productId}}`, authenticated: true });
+        if (order.status === 'WAITING' && qrCode) {
+          qrCodes.push({ subjectKey: session.account.subjectKey, orderNo: order.orderNo, qrCode, cachedAt: Date.now() });
           saveQrCodes();
         }
-        recordOrder(order);
+        recordOrder(order, true);
         await refreshPaidBalance();
-        return order;
+        return toOrderView(order, qrCode || null);
       } catch (error) {
         reloadOrders = true;
         try { await readRechargeOrders(); } catch { orderRetryAt = Date.now() + 30000; }
@@ -645,52 +600,60 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     return creatingOrder;
   }
 
-  // 手动刷新列表后继续监控待支付订单。
-  function getRechargeOrders(query) {
-    return enqueue(async () => {
-      try { return await readRechargeOrders(query); }
-      finally { scheduleOrderCheck(); }
-    });
-  }
-
-  // 两种登录身份共用消费接口，凭据及查询范围由现有账户鉴权处理。
-  function getTransactions(query) {
-    return enqueue(async () => {
-      const data = await request(`/anonymous/yibiao/finance/consumptions?${pageQuery(query)}`, {
-        baseUrl: SERVICE_BASE_URL, method: 'GET', authenticated: true,
-      });
-      return { records: data.slice(0, PAGE_SIZE).map((item) => ({ ...item,
-        id: String(item.id), consumePoint: String(item.consumePoint),
-        availableAfter: item.availableAfter == null ? null : String(item.availableAfter),
-      })), current: query.page, size: PAGE_SIZE, hasMore: data.length > PAGE_SIZE };
-    });
-  }
-
-  // 先查询服务端状态，仅为仍待支付的订单附上当前账户的有效本地缓存。
-  function getRechargeOrder(orderNo, refresh = false) {
+  // 订单页按来源分页查询，查询后继续监控其中的待支付订单。
+  function getRechargeOrders({ current, sourceAccountId }) {
     return enqueue(async () => {
       try {
-        const order = await readRechargeOrder(orderNo, refresh);
+        const page = await readRechargeOrders({ current, size: PAGE_SIZE, sourceAccountId });
+        return { ...page, records: page.records.map((order) => toOrderView(order)) };
+      } finally { scheduleOrderCheck(); }
+    });
+  }
+
+  // 两种登录身份共用消费接口，可按本人历史来源查询，凭据及查询范围由服务端鉴权处理。
+  function getTransactions({ current, sourceAccountId }) {
+    return enqueue(async () => {
+      const query = new URLSearchParams({ current: String(current), size: String(PAGE_SIZE) });
+      if (sourceAccountId) query.set('sourceAccountId', sourceAccountId);
+      const page = readPage(await request(`/anonymous/yibiao/finance/consumptions?${query}`, {
+        method: 'GET', authenticated: true,
+      }), '流水');
+      return {
+        ...page,
+        records: page.records.map((item) => ({
+          id: String(item.id),
+          requestNo: item.requestNo || null,
+          aiType: item.aiType || null,
+          consumePoint: String(item.consumePoint),
+          // 历史来源结算到团队时服务端隐藏团队余额。
+          availableAfter: item.availableAfter == null ? null : String(item.availableAfter),
+          createTime: item.createTime,
+        })),
+      };
+    });
+  }
+
+  // 先查询本地订单状态，仅为仍待支付的订单附上当前账户的有效本地缓存。
+  function getRechargeOrder(orderNo) {
+    return enqueue(async () => {
+      try {
+        const order = await readRechargeOrder(orderNo);
         pruneQrCodes();
         const cached = order.status === 'WAITING'
-          ? qrCodes.find((item) => item.orderNo === order.orderNo)
+          ? qrCodes.find((item) => item.subjectKey === session?.account?.subjectKey && item.orderNo === order.orderNo)
           : null;
-        return { ...order, qrCode: cached?.qrCode || null };
+        return toOrderView(order, cached?.qrCode || null);
       }
       finally { scheduleOrderCheck(); }
     });
   }
 
-  // 关单仅提交一次；以服务端实际状态更新二维码和余额，失败时只重查原单。
+  // 关单后重新查询订单状态；拒绝关单时也查询，处理付款与关单并发。
   function closeRechargeOrder(orderNo) {
     return enqueue(async () => {
       try {
-        const order = orderView(await request(`/orders/${encodeURIComponent(orderNo)}/close`, {
-          baseUrl: RECHARGE_BASE_URL, authenticated: true,
-        }));
-        recordOrder(order);
-        await refreshPaidBalance();
-        return order;
+        await request(`${RECHARGE_PATH}/orders/${orderNo}/close`, { authenticated: true });
+        return toOrderView(await readRechargeOrder(orderNo));
       } catch (error) {
         try { await readRechargeOrder(orderNo); } catch { orderRetryAt = Date.now() + 30000; }
         throw error;
@@ -718,8 +681,6 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     resetOrderTracking();
     clearTimeout(refreshTimer);
     clearTimeout(qrCleanupTimer);
-    settlementTimers.forEach(clearTimeout);
-    settlementTimers.clear();
     powerMonitor.removeListener('resume', handleResume);
     shutdown.abort();
     listeners.clear();
@@ -727,9 +688,9 @@ function createOfficialAccountService({ app, configStore, powerMonitor, fetchImp
     return tail;
   }
 
-  return { start, getState, onChanged, sendEmailCode, loginWithEmail, bindEmail, refreshBalance, notifyAiCompleted, getRechargeOptions,
-    redeemCode, createInvoiceApplication, getInvoiceApplication, getRefunds, createRefund,
-    createRechargeOrder, getRechargeOrders, getTransactions, getRechargeOrder, closeRechargeOrder, onRechargeOrderChanged, close };
+  return { start, getState, onChanged, sendEmailCode, loginWithEmail, bindEmail, refreshBalance, getRechargeOptions,
+    redeemCode, getInvoiceApplication, createInvoiceApplication, createRechargeOrder, getRechargeOrders, getTransactions,
+    getRechargeOrder, closeRechargeOrder, onRechargeOrderChanged, close };
 }
 
 module.exports = { createOfficialAccountService };

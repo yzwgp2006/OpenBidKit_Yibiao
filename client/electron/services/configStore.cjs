@@ -3,7 +3,6 @@ const path = require('node:path');
 const { getConfigFilePath } = require('../utils/paths.cjs');
 const { createAnalyticsClientId } = require('../utils/machineIdentity.cjs');
 const { defaultExportFormat, normalizeExportFormat } = require('./exportFormatDefaults.cjs');
-const { AI_BASE_URL } = require('./officialApi.cjs');
 
 const textModelProviders = ['official', 'jinlong', 'volcengine', 'deepseek', 'agnes', 'custom'];
 const imageModelProviders = ['official', 'jinlong', 'volcengine', 'google-ai-studio', 'agnes', 'custom', 'comfyui'];
@@ -23,7 +22,7 @@ const googleImageSizes = ['512', '1K', '2K', '4K'];
 const agnesImageRatios = ['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9'];
 
 const textProviderBaseUrls = {
-  official: AI_BASE_URL,
+  official: 'https://v3.yibiao.pro/qhp-ai/anonymous/openai/v1',
   jinlong: 'https://jlaudeapi.com/v1',
   volcengine: 'https://ark.cn-beijing.volces.com/api/v3',
   deepseek: 'https://api.deepseek.com',
@@ -115,12 +114,12 @@ const defaultTextModelProfiles = {
 const defaultImageModelProfiles = {
   official: {
     provider: 'official',
-    base_url: AI_BASE_URL,
+    base_url: textProviderBaseUrls.official,
     api_key: '',
     model_name: 'IMAGE_GENERATION',
     image_size: '1024x1024',
     request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
+    concurrency_limit: 50,
     status: 'untested',
     tested_at: '',
     last_error: '',
@@ -144,6 +143,7 @@ const defaultImageModelProfiles = {
     model_name: '',
     image_size: '1024x1024',
     image_ratio: '1:1',
+    image_watermark: true,
     request_mode: 'normal',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
@@ -441,9 +441,18 @@ function normalizeImageRatio(value) {
   return agnesImageRatios.includes(value) ? value : '1:1';
 }
 
+// 固定官方生图运行参数，并保存各服务商的测试结果。
 function normalizeImageModelProfile(provider, profile) {
   const defaults = defaultImageModelProfiles[provider];
   const source = profile || {};
+  if (provider === 'official') {
+    return {
+      ...defaults,
+      status: source.status ?? defaults.status,
+      tested_at: source.tested_at ?? defaults.tested_at,
+      last_error: source.last_error ?? defaults.last_error,
+    };
+  }
   const useProviderDefaultImageModel = provider === 'jinlong' && !String(source.model_name ?? '').trim();
   return {
     provider,
@@ -454,6 +463,7 @@ function normalizeImageModelProfile(provider, profile) {
     model_name: useProviderDefaultImageModel ? defaults.model_name : source.model_name !== undefined ? source.model_name : defaults.model_name,
     image_size: normalizeImageSize(provider, useProviderDefaultImageModel ? defaults.image_size : source.image_size, defaults.image_size),
     ...(provider === 'agnes' ? { image_ratio: normalizeImageRatio(source.image_ratio) } : {}),
+    ...(provider === 'volcengine' ? { image_watermark: source.image_watermark !== undefined ? Boolean(source.image_watermark) : defaults.image_watermark } : {}),
     request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : source.request_mode, defaults.request_mode),
     concurrency_limit: normalizeImageConcurrencyLimit(source.concurrency_limit, defaults.concurrency_limit),
     comfyui_workflow: source.comfyui_workflow !== undefined ? String(source.comfyui_workflow) : (defaults.comfyui_workflow || ''),
@@ -490,21 +500,17 @@ function normalizeConfig(config) {
     textModelProfiles.custom = textProfileFromUnknownProvider(source, rawTextProvider, textModelProfiles.custom);
   }
   const officialApiModelType = source.official_api_model_type ?? defaultConfig.official_api_model_type;
-  // 官方协议固定为 V4；历史数据由后端迁移，本机旧 Key 须登录后重新取得。
-  Object.assign(textModelProfiles.official, {
-    api_key: source.official_api_version === 4 ? textModelProfiles.official.api_key : '',
+  // 官方服务只接受两种逻辑模型且固定返回 SSE，模型名始终跟随模型类型，也覆盖旧版保存的模型名。
+  textModelProfiles.official = {
+    ...textModelProfiles.official,
     model_name: officialApiModelType === 'high-quality' ? 'REASONING' : 'TEXT_GENERATION',
     request_mode: 'stream',
-  });
+  };
   const activeTextProfile = textModelProfiles[textModelProvider];
   const sourceImageModel = source.image_model && typeof source.image_model === 'object' ? source.image_model : {};
   const imageModelProvider = isImageModelProvider(sourceImageModel.provider) ? sourceImageModel.provider : defaultConfig.image_model.provider;
   const imageModelProfiles = normalizeImageModelProfiles(source.image_model_profiles);
   imageModelProfiles[imageModelProvider] = normalizeImageModelProfile(imageModelProvider, sourceImageModel);
-  Object.assign(imageModelProfiles.official, {
-    api_key: textModelProfiles.official.api_key,
-    model_name: 'IMAGE_GENERATION',
-  });
   const activeImageProfile = imageModelProfiles[imageModelProvider];
   const hasGpuHardwareAccelerationEnabled = typeof source.gpu_hardware_acceleration_enabled === 'boolean';
   const hasGpuHardwareAccelerationConfigured = typeof source.gpu_hardware_acceleration_configured === 'boolean';
@@ -519,7 +525,6 @@ function normalizeConfig(config) {
     ...defaultConfig,
     text_model_provider: textModelProvider,
     official_api_model_type: officialApiModelType,
-    official_api_version: source.official_api_version === 4 ? 4 : 0,
     text_model_profiles: textModelProfiles,
     api_key: activeTextProfile.api_key,
     base_url: activeTextProfile.base_url,

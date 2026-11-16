@@ -1,15 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
 import { trackConfigUsage } from '../../../shared/analytics/analytics';
 import { AppDialog, AppSwitch, DetailHelpLink, FloatingToolbar, InlineSpinner, InputWithAction, OfflineLicenseActivationDialog, useAutoAnswer, useToast } from '../../../shared/ui';
 import { showUpdateReadyToast } from '../../../shared/updateToast';
 import type { FloatingToolbarGroup } from '../../../shared/ui';
 import type { AgentSelfCheckResult, AgentSelfCheckStepStatus, AiRequestMode, ClientConfig, ComponentsConfig, FileParserProvider, ImageModelConfig, ImageModelProfiles, ImageModelProvider, ImageModelRatio, ImageModelSize, ImageModelStatus, LicenseRuntimeStatus, TextModelConfig, TextModelProfiles, TextModelProvider, UpdateChannel } from '../../../shared/types';
 import type { SettingsPageRequest, SettingsPageState, SettingsTab } from '../types';
-import OfficialAccountControls from '../components/OfficialAccountControls';
-import OfficialInvoicePanel from '../components/OfficialInvoicePanel';
-import OfficialOrdersPanel from '../components/OfficialOrdersPanel';
-import OfficialTransactionsPanel from '../components/OfficialTransactionsPanel';
+import ChangelogDialog from '../../changelog/components/ChangelogDialog';
+import { useChangelogUnread } from '../../changelog/hooks/useChangelogUnread';
+import OfficialApiPanel from '../components/OfficialApiPanel';
+import type { OfficialApiTab } from '../components/OfficialApiPanel';
 import StorageSpaceDialog from '../components/StorageSpaceDialog';
 
 type UpdateStatus = 'idle' | 'checking' | 'downloading' | 'downloaded' | 'error' | 'disabled';
@@ -68,13 +67,6 @@ const textModelProviders: Array<{ value: TextModelProvider; label: string }> = [
   { value: 'custom', label: '自定义' },
 ];
 
-const officialApiTabs = [
-  { id: 'statement', label: '声明' },
-  { id: 'orders', label: '订单' },
-  { id: 'transactions', label: '流水' },
-  { id: 'invoice', label: '开票信息' },
-] as const;
-
 const aiRequestModeOptions: Array<{ value: AiRequestMode; label: string }> = [
   { value: 'normal', label: '普通请求' },
   { value: 'stream', label: '流式请求' },
@@ -86,7 +78,7 @@ const DEFAULT_TEXT_CONCURRENCY_LIMIT = 10;
 const DEFAULT_TEXT_TEMPERATURE = 0.7;
 
 const textProviderDefaults: Record<TextModelProvider, TextModelConfig> = {
-  official: { api_key: '', base_url: 'https://v4-i.yibiao.pro:11443/qhp-ai/anonymous/openai/v1', model_name: 'TEXT_GENERATION', multimodal_enabled: true, reasoning_effort: '', context_length_limit: 258000, output_token_limit: 128000, concurrency_limit: 50, temperature_enabled: false, temperature: DEFAULT_TEXT_TEMPERATURE, request_mode: 'stream' },
+  official: { api_key: '', base_url: 'https://v3.yibiao.pro/qhp-ai/anonymous/openai/v1', model_name: 'TEXT_GENERATION', multimodal_enabled: true, reasoning_effort: '', context_length_limit: 258000, output_token_limit: 128000, concurrency_limit: 50, temperature_enabled: false, temperature: DEFAULT_TEXT_TEMPERATURE, request_mode: 'stream' },
   jinlong: { api_key: '', base_url: 'https://jlaudeapi.com/v1', model_name: 'gpt-3.5-turbo', multimodal_enabled: false, reasoning_effort: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, output_token_limit: DEFAULT_TEXT_OUTPUT_TOKEN_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, temperature_enabled: false, temperature: DEFAULT_TEXT_TEMPERATURE, request_mode: 'stream' },
   volcengine: { api_key: '', base_url: 'https://ark.cn-beijing.volces.com/api/v3', model_name: '', multimodal_enabled: false, reasoning_effort: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, output_token_limit: DEFAULT_TEXT_OUTPUT_TOKEN_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, temperature_enabled: false, temperature: DEFAULT_TEXT_TEMPERATURE, request_mode: 'stream' },
   deepseek: { api_key: '', base_url: 'https://api.deepseek.com', model_name: '', multimodal_enabled: false, reasoning_effort: '', context_length_limit: DEFAULT_TEXT_CONTEXT_LENGTH_LIMIT, output_token_limit: DEFAULT_TEXT_OUTPUT_TOKEN_LIMIT, concurrency_limit: DEFAULT_TEXT_CONCURRENCY_LIMIT, temperature_enabled: false, temperature: DEFAULT_TEXT_TEMPERATURE, request_mode: 'stream' },
@@ -216,7 +208,7 @@ function textProfileFromState(textModel: SettingsPageState['textModel']): TextMo
 }
 
 const imageProviders: Array<{ value: ImageModelProvider; label: string }> = [
-  { value: 'official', label: '易标官方 API' },
+  { value: 'official', label: '易标官方API' },
   { value: 'jinlong', label: '金龙中转站【推荐】' },
   { value: 'volcengine', label: '火山方舟' },
   { value: 'google-ai-studio', label: 'Google AI Studio' },
@@ -292,12 +284,12 @@ function normalizeImageSize(provider: ImageModelProvider, value?: string): Image
 const imageProviderDefaults: ImageModelProfiles = {
   official: {
     provider: 'official',
-    base_url: 'https://v4-i.yibiao.pro:11443/qhp-ai/anonymous/openai/v1',
+    base_url: textProviderDefaults.official.base_url,
     api_key: '',
     model_name: 'IMAGE_GENERATION',
     image_size: '1024x1024',
     request_mode: 'stream',
-    concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
+    concurrency_limit: 50,
     status: 'untested',
     tested_at: '',
     last_error: '',
@@ -320,6 +312,7 @@ const imageProviderDefaults: ImageModelProfiles = {
     api_key: '',
     model_name: '',
     image_size: '1024x1024',
+    image_watermark: true,
     request_mode: 'stream',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
@@ -389,7 +382,7 @@ const imageProviderApiKeyUrls: Record<ImageModelProvider, string> = {
 };
 
 const imageProviderLabels: Record<ImageModelProvider, string> = {
-  official: '易标官方 API',
+  official: '易标官方API',
   jinlong: '金龙中转站',
   volcengine: '火山方舟',
   'google-ai-studio': 'Google AI Studio',
@@ -399,7 +392,6 @@ const imageProviderLabels: Record<ImageModelProvider, string> = {
 };
 
 function getImageBaseUrlDescription(provider: ImageModelProvider) {
-  if (provider === 'official') return '易标 V4 官方图片生成接口，与文本模型共用账户和点数';
   if (provider === 'jinlong') return '金龙中转站 OpenAI 兼容接口地址';
   if (provider === 'volcengine') return '火山方舟 OpenAI 兼容接口地址';
   if (provider === 'agnes') return 'Agnes AI OpenAI 兼容接口地址';
@@ -418,7 +410,6 @@ function getImageApiKeyDescription(provider: ImageModelProvider) {
 }
 
 function getImageModelDescription(provider: ImageModelProvider) {
-  if (provider === 'official') return '自动使用官方图片生成模型';
   if (provider === 'jinlong') return '填写金龙中转站已开通的生图模型名称';
   if (provider === 'volcengine') return '填写火山方舟控制台中已开通的模型或推理接入点 ID';
   if (provider === 'agnes') return '填写 Agnes AI 已开通的生图模型名称';
@@ -443,8 +434,17 @@ function createDefaultImageModelProfiles(): ImageModelProfiles {
   }), {} as ImageModelProfiles);
 }
 
+// 固定官方生图运行参数，并保留档案中的测试结果。
 function normalizeImageModelProfile(provider: ImageModelProvider, profile?: Partial<ImageModelConfig>): ImageModelConfig {
   const defaults = imageProviderDefaults[provider];
+  if (provider === 'official') {
+    return {
+      ...defaults,
+      status: profile?.status ?? defaults.status,
+      tested_at: profile?.tested_at ?? defaults.tested_at,
+      last_error: profile?.last_error ?? defaults.last_error,
+    };
+  }
   const useProviderDefaultImageModel = provider === 'jinlong' && !String(profile?.model_name ?? '').trim();
   return {
     provider,
@@ -453,6 +453,7 @@ function normalizeImageModelProfile(provider: ImageModelProvider, profile?: Part
     model_name: useProviderDefaultImageModel ? defaults.model_name : profile?.model_name ?? defaults.model_name,
     image_size: normalizeImageSize(provider, useProviderDefaultImageModel ? defaults.image_size : profile?.image_size ?? defaults.image_size),
     ...(provider === 'agnes' ? { image_ratio: profile?.image_ratio ?? defaults.image_ratio ?? '1:1' } : {}),
+    ...(provider === 'volcengine' ? { image_watermark: profile?.image_watermark ?? defaults.image_watermark ?? true } : {}),
     request_mode: normalizeAiRequestMode(useProviderDefaultImageModel ? defaults.request_mode : profile?.request_mode ?? defaults.request_mode),
     concurrency_limit: normalizeImageConcurrencyLimit(profile?.concurrency_limit ?? defaults.concurrency_limit),
     comfyui_workflow: profile?.comfyui_workflow ?? defaults.comfyui_workflow ?? '',
@@ -523,7 +524,15 @@ function normalizeImageModelProfiles(profiles?: Partial<ImageModelProfiles>): Im
   }), {} as ImageModelProfiles);
 }
 
+// 从设置草稿生成待保存档案，官方服务使用固定配置。
 function imageProfileFromState(imageModel: SettingsPageState['imageModel']): ImageModelConfig {
+  if (imageModel.provider === 'official') {
+    return normalizeImageModelProfile('official', {
+      status: imageModel.status,
+      tested_at: imageModel.tested_at,
+      last_error: imageModel.last_error,
+    });
+  }
   return {
     provider: imageModel.provider,
     base_url: imageModel.provider === 'custom' || imageModel.provider === 'comfyui' ? imageModel.base_url || '' : imageProviderDefaults[imageModel.provider].base_url,
@@ -531,6 +540,7 @@ function imageProfileFromState(imageModel: SettingsPageState['imageModel']): Ima
     model_name: imageModel.model_name,
     image_size: normalizeImageSize(imageModel.provider, imageModel.image_size),
     ...(imageModel.provider === 'agnes' ? { image_ratio: imageModel.image_ratio || '1:1' } : {}),
+    ...(imageModel.provider === 'volcengine' ? { image_watermark: imageModel.image_watermark !== false } : {}),
     request_mode: imageModel.request_mode,
     concurrency_limit: normalizeImageConcurrencyLimit(imageModel.concurrency_limit),
     comfyui_workflow: imageModel.comfyui_workflow || '',
@@ -664,13 +674,13 @@ interface SettingsPageProps {
   registerLeaveGuard?: (guard: ((nextSection?: string) => Promise<boolean>) | null) => void;
 }
 
-// 管理设置草稿，并在离开文本模型设置时提示尚未填写的上下文长度。
+// 管理设置草稿、模型配置和文本与生图共用的官方账户面板。
 function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, registerLeaveGuard }: SettingsPageProps) {
   const [state, setState] = useState<SettingsPageState>(initialState);
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => request?.tab ?? 'general');
   const [rechargeRequested, setRechargeRequested] = useState(false);
   const [savedConfig, setSavedConfig] = useState<ClientConfig | null>(null);
-  const [officialApiTab, setOfficialApiTab] = useState<typeof officialApiTabs[number]['id']>('statement');
+  const [officialApiTab, setOfficialApiTab] = useState<OfficialApiTab>('statement');
   const [textModels, setTextModels] = useState<string[]>([]);
   const [reasoningEfforts, setReasoningEfforts] = useState<string[]>([]);
   const [imageModels, setImageModels] = useState<string[]>([]);
@@ -693,6 +703,8 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
   const [exportingAgentSelfCheckReport, setExportingAgentSelfCheckReport] = useState(false);
   const [agentAutoAnswerDraft, setAgentAutoAnswerDraft] = useState(false);
   const [contextLengthDialogOpen, setContextLengthDialogOpen] = useState(false);
+  const [changelogOpen, setChangelogOpen] = useState(false);
+  const { hasUnread: changelogUnread, markSeen: markChangelogSeen } = useChangelogUnread();
   const contextLengthLeaveResolverRef = useRef<((allowed: boolean) => void) | null>(null);
   const { showToast } = useToast();
   const { enabled: agentAutoAnswerEnabled } = useAutoAnswer();
@@ -771,8 +783,6 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         setState((prev) => ({
           ...prev,
           textModel: prev.textModel.provider === 'official' ? { ...prev.textModel, api_key: apiKey } : prev.textModel,
-          imageModel: prev.imageModel.provider === 'official' ? { ...prev.imageModel, api_key: apiKey } : prev.imageModel,
-          imageModelProfiles: { ...prev.imageModelProfiles, official: { ...prev.imageModelProfiles.official, api_key: apiKey } },
           textModelProfiles: {
             ...prev.textModelProfiles,
             official: { ...prev.textModelProfiles.official, api_key: apiKey },
@@ -781,8 +791,6 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         setSavedConfig((prev) => prev ? {
           ...prev,
           ...(prev.text_model_provider === 'official' ? { api_key: apiKey } : {}),
-          image_model: prev.image_model.provider === 'official' ? { ...prev.image_model, api_key: apiKey } : prev.image_model,
-          image_model_profiles: { ...prev.image_model_profiles, official: { ...prev.image_model_profiles.official, api_key: apiKey } },
           text_model_profiles: {
             ...prev.text_model_profiles,
             official: { ...prev.text_model_profiles.official, api_key: apiKey },
@@ -1083,21 +1091,6 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
       officialApiModelType: modelType,
       textModel: { ...prev.textModel, model_name: modelType === 'high-quality' ? 'REASONING' : 'TEXT_GENERATION' },
     }));
-  };
-
-  // 用方向键及首尾键切换官方账户页签，并同步键盘焦点。
-  const handleOfficialApiTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const index = officialApiTabs.findIndex((tab) => tab.id === officialApiTab);
-    const nextIndex = event.key === 'ArrowRight' ? (index + 1) % officialApiTabs.length
-      : event.key === 'ArrowLeft' ? (index + officialApiTabs.length - 1) % officialApiTabs.length
-      : event.key === 'Home' ? 0
-      : event.key === 'End' ? officialApiTabs.length - 1
-      : -1;
-    if (nextIndex === -1) return;
-    event.preventDefault();
-    const nextTab = officialApiTabs[nextIndex].id;
-    setOfficialApiTab(nextTab);
-    event.currentTarget.querySelector<HTMLButtonElement>(`#official-api-tab-${nextTab}`)?.focus();
   };
 
   const updateTextModelConfig = (partial: Partial<Omit<SettingsPageState['textModel'], 'provider'>>, options: { clearModels?: boolean } = {}) => {
@@ -1910,8 +1903,10 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
             </label>
           </div>
           {state.textModel.provider === 'official' ? (
-            <>
-              <div className="settings-list">
+            <OfficialApiPanel
+              tab={officialApiTab}
+              onTabChange={setOfficialApiTab}
+              modelControls={(
                 <label className="settings-row">
                   <div className="settings-row-copy"><strong>模型类型</strong></div>
                   <select
@@ -1922,65 +1917,10 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
                     <option value="high-quality">高质量优先</option>
                   </select>
                 </label>
-                <OfficialAccountControls
-                  onViewOrders={() => setOfficialApiTab('orders')}
-                  rechargeRequested={configLoaded && rechargeRequested}
-                  onRechargeRequestHandled={() => setRechargeRequested(false)}
-                />
-              </div>
-              <div className="official-api-details">
-                <div className="official-api-tabs" role="tablist" aria-label="官方账户信息" onKeyDown={handleOfficialApiTabKeyDown}>
-                  {officialApiTabs.map((tab) => (
-                    <button
-                      type="button"
-                      className={`official-api-tab${officialApiTab === tab.id ? ' is-active' : ''}`}
-                      role="tab"
-                      id={`official-api-tab-${tab.id}`}
-                      aria-controls={`official-api-panel-${tab.id}`}
-                      aria-selected={officialApiTab === tab.id}
-                      tabIndex={officialApiTab === tab.id ? 0 : -1}
-                      key={tab.id}
-                      onClick={() => setOfficialApiTab(tab.id)}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-                <div
-                  className="official-api-tab-content"
-                  role="tabpanel"
-                  id={`official-api-panel-${officialApiTab}`}
-                  aria-labelledby={`official-api-tab-${officialApiTab}`}
-                  tabIndex={0}
-                >
-                  {officialApiTab === 'statement' ? (
-                    <div className="settings-row">
-                      <div className="settings-row-copy official-api-statement" style={{ gridColumn: '1 / -1' }}>
-                        <strong>充值即代表您认可以下协议</strong>
-                        <ul>
-                          <li>为简化操作流程，允许无账号充值（最多100元），但该模式一旦您的电脑出现故障，换设备、重装软件、清理缓存等，会导致余额无法找回，<strong>长期使用一定要绑定邮箱</strong>！</li>
-                          <li>官方API特色：为保证高可用，<strong>彻底解决模型报错、标书生成一半就失败的问题</strong>。官方API采用多供应商、多模型路由的模式，故成本不确定，具体费用取决于您当时被路由到的模型服务商。</li>
-                          <li>关于计费：我们会在您被路由到的模型<strong>成本上额外增加30%</strong>，用作服务器运维、税费、利润等。易标会甄选优质服务商，并大批量采购以拿到更优惠的成本价，可以确定的是即使增加了30%，性价比优先模式下，也<strong>比DeepSeek官网的价格更低。</strong></li>
-                          <li>
-                            模型类型：
-                            <ul>
-                              <li>性价比优先：会优选价格最低的模型，当低价模型不可用时按价格由低到高排序逐个重试</li>
-                              <li>高质量优先：会优选质量更高的模型，当高质量模型不可用时，按性能从高到低逐个重试</li>
-                            </ul>
-                          </li>
-                        </ul>
-                      </div>
-                    </div>
-                  ) : officialApiTab === 'orders' ? (
-                    <OfficialOrdersPanel />
-                  ) : officialApiTab === 'invoice' ? (
-                    <OfficialInvoicePanel />
-                  ) : (
-                    <OfficialTransactionsPanel />
-                  )}
-                </div>
-              </div>
-            </>
+              )}
+              rechargeRequested={configLoaded && rechargeRequested}
+              onRechargeRequestHandled={() => setRechargeRequested(false)}
+            />
           ) : (
             <>
               <div className="settings-list">
@@ -2174,7 +2114,7 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
       )}
 
       {activeTab === 'image-model' && (
-        <section className="settings-page-section">
+        <section className={`settings-page-section${state.imageModel.provider === 'official' ? ' settings-official-api' : ''}`}>
           <div className={`image-model-status is-${imageModelStatus}`}>
             <div>
               <strong>接口状态：{currentImageStatus.label}</strong>
@@ -2189,7 +2129,7 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
             <label className="settings-row">
               <div className="settings-row-copy">
                 <strong>服务提供商</strong>
-                <span>各家生图接口不统一，先选择服务商再配置模型</span>
+                {state.imageModel.provider !== 'official' && <span>各家生图接口不统一，先选择服务商再配置模型</span>}
               </div>
               <select
                 value={state.imageModel.provider}
@@ -2203,177 +2143,208 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
                 ))}
               </select>
             </label>
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>Base URL</strong>
-                <span>{getImageBaseUrlDescription(state.imageModel.provider)}</span>
-              </div>
-              <input
-                type="text"
-                value={state.imageModel.base_url || ''}
-                placeholder={state.imageModel.provider === 'custom' ? 'https://api.example.com/v1' : state.imageModel.provider === 'comfyui' ? 'http://127.0.0.1:8188' : imageProviderDefaults[state.imageModel.provider].base_url}
-                onChange={(event) => updateImageModelConfig({ base_url: event.target.value }, { clearModels: true })}
-                disabled={state.imageModel.provider !== 'custom' && state.imageModel.provider !== 'comfyui'}
-              />
-            </label>
-            {state.imageModel.provider === 'official' && (
-              <div className="settings-row">
-                <div className="settings-row-copy"><strong>官方账户</strong><span>自动使用文本模型页的官方账户与可用 Key，生成图片会消耗点数</span></div>
-                <button type="button" className="inline-action" onClick={() => { void changeSettingsTab('text-model'); }}>账户与余额</button>
-              </div>
-            )}
-            {state.imageModel.provider !== 'comfyui' && state.imageModel.provider !== 'official' && (
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>API Key</strong>
-                <span>{getImageApiKeyDescription(state.imageModel.provider)}</span>
-              </div>
-              <InputWithAction
-                type="password"
-                value={state.imageModel.api_key}
-                placeholder="请输入生图服务 API Key"
-                onChange={(event) => updateImageModelConfig({ api_key: event.target.value }, { clearModels: true })}
-                actionLabel="获取"
-                actionTitle="打开当前生图服务商的 API Key 获取页面"
-                onAction={() => { void openImageProviderApiKeyPage(); }}
-              />
-            </label>
-            )}
-            {state.imageModel.provider === 'comfyui' && (
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>工作流 JSON</strong>
-                <span>{getImageModelDescription(state.imageModel.provider)}</span>
-              </div>
-              <textarea
-                rows={6}
-                value={state.imageModel.comfyui_workflow || ''}
-                placeholder={getImageModelPlaceholder(state.imageModel.provider)}
-                onChange={(event) => updateImageModelConfig({ comfyui_workflow: event.target.value })}
-              />
-            </label>
-            )}
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>模型名称</strong>
-                <span>{state.imageModel.provider === 'comfyui' ? 'ComfyUI 由工作流决定模型，无需填写模型名称' : getImageModelDescription(state.imageModel.provider)}</span>
-              </div>
-              <div className="settings-control-with-action">
-                {state.imageModel.provider !== 'comfyui' && (imageModels.length > 0 ? (
-                  <select
-                    value={state.imageModel.model_name}
-                    onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
-                  >
-                    {imageModels.map((model) => <option value={model} key={model}>{model}</option>)}
-                  </select>
-                ) : (
+            {state.imageModel.provider !== 'official' && (
+              <>
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>Base URL</strong>
+                    <span>{getImageBaseUrlDescription(state.imageModel.provider)}</span>
+                  </div>
                   <input
                     type="text"
-                    value={state.imageModel.model_name}
-                    placeholder={getImageModelPlaceholder(state.imageModel.provider)}
-                    onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
-                    disabled={state.imageModel.provider === 'official'}
+                    value={state.imageModel.base_url || ''}
+                    placeholder={state.imageModel.provider === 'custom' ? 'https://api.example.com/v1' : state.imageModel.provider === 'comfyui' ? 'http://127.0.0.1:8188' : imageProviderDefaults[state.imageModel.provider].base_url}
+                    onChange={(event) => updateImageModelConfig({ base_url: event.target.value }, { clearModels: true })}
+                    disabled={state.imageModel.provider !== 'custom' && state.imageModel.provider !== 'comfyui'}
                   />
-                ))}
-                {state.imageModel.provider !== 'comfyui' && state.imageModel.provider !== 'official' && (
-                <button
-                  type="button"
-                  className="inline-action"
-                  onClick={fetchImageModels}
-                  disabled={loadingModels === 'image'}
-                >
-                  {loadingModels === 'image' && <InlineSpinner />}
-                  {loadingModels === 'image' ? '获取中' : '获取'}
-                </button>
+                </label>
+                {state.imageModel.provider !== 'comfyui' && (
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>API Key</strong>
+                    <span>{getImageApiKeyDescription(state.imageModel.provider)}</span>
+                  </div>
+                  <InputWithAction
+                    type="password"
+                    value={state.imageModel.api_key}
+                    placeholder="请输入生图服务 API Key"
+                    onChange={(event) => updateImageModelConfig({ api_key: event.target.value }, { clearModels: true })}
+                    actionLabel="获取"
+                    actionTitle="打开当前生图服务商的 API Key 获取页面"
+                    onAction={() => { void openImageProviderApiKeyPage(); }}
+                  />
+                </label>
                 )}
-                <button type="button" className="inline-action" onClick={testImageConfig} disabled={testingImageModel}>
-                  {testingImageModel && <InlineSpinner />}
-                  {testingImageModel ? '测试中' : '测试'}
-                </button>
-              </div>
-            </label>
+                {state.imageModel.provider === 'comfyui' && (
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>工作流 JSON</strong>
+                    <span>{getImageModelDescription(state.imageModel.provider)}</span>
+                  </div>
+                  <textarea
+                    rows={6}
+                    value={state.imageModel.comfyui_workflow || ''}
+                    placeholder={getImageModelPlaceholder(state.imageModel.provider)}
+                    onChange={(event) => updateImageModelConfig({ comfyui_workflow: event.target.value })}
+                  />
+                </label>
+                )}
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>模型名称</strong>
+                    <span>{state.imageModel.provider === 'comfyui' ? 'ComfyUI 由工作流决定模型，无需填写模型名称' : getImageModelDescription(state.imageModel.provider)}</span>
+                  </div>
+                  <div className="settings-control-with-action">
+                    {state.imageModel.provider !== 'comfyui' && (imageModels.length > 0 ? (
+                      <select
+                        value={state.imageModel.model_name}
+                        onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
+                      >
+                        {imageModels.map((model) => <option value={model} key={model}>{model}</option>)}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={state.imageModel.model_name}
+                        placeholder={getImageModelPlaceholder(state.imageModel.provider)}
+                        onChange={(event) => updateImageModelConfig({ model_name: event.target.value })}
+                      />
+                    ))}
+                    {state.imageModel.provider !== 'comfyui' && (
+                    <button
+                      type="button"
+                      className="inline-action"
+                      onClick={fetchImageModels}
+                      disabled={loadingModels === 'image'}
+                    >
+                      {loadingModels === 'image' && <InlineSpinner />}
+                      {loadingModels === 'image' ? '获取中' : '获取'}
+                    </button>
+                    )}
+                    <button type="button" className="inline-action" onClick={testImageConfig} disabled={testingImageModel}>
+                      {testingImageModel && <InlineSpinner />}
+                      {testingImageModel ? '测试中' : '测试'}
+                    </button>
+                  </div>
+                </label>
+              </>
+            )}
           </div>
 
-          <div className="settings-group-title">高级参数</div>
-          <div className="settings-list">
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>图片尺寸</strong>
-                <span>{state.imageModel.provider === 'google-ai-studio'
-                  ? '使用 Google AI Studio 官方 imageSize 枚举'
-                  : state.imageModel.provider === 'comfyui'
-                    ? '尺寸会注入工作流的 Latent 节点（宽×高）'
-                    : state.imageModel.provider === 'agnes' && state.imageModel.model_name === 'agnes-image-2.1-flash'
-                      ? 'Agnes Image 2.1 Flash 使用 1K 至 4K 尺寸档位'
-                      : state.imageModel.provider === 'agnes'
-                        ? 'Agnes Image 2.0 Flash 使用官方支持的具体尺寸'
-                        : '使用 OpenAI Image API 官方常用尺寸枚举'}</span>
-              </div>
-              <select
-                value={state.imageModel.image_size}
-                onChange={(event) => updateImageModelConfig({ image_size: event.target.value as ImageModelSize })}
-              >
-                {!currentImageSizeSupported && (
-                  <option value={state.imageModel.image_size} disabled>
-                    {state.imageModel.image_size}（当前模型不支持，请重新选择）
-                  </option>
-                )}
-                {currentImageSizeOptions.map((option) => (
-                  <option value={option.value} key={option.value}>{option.label}</option>
-                ))}
-              </select>
-            </label>
-            {state.imageModel.provider === 'agnes' && state.imageModel.model_name === 'agnes-image-2.1-flash' && (
-              <label className="settings-row">
-                <div className="settings-row-copy">
-                  <strong>图片宽高比</strong>
-                  <span>与 1K 至 4K 尺寸档位配合使用</span>
+          {state.imageModel.provider === 'official' ? (
+            <OfficialApiPanel
+              tab={officialApiTab}
+              onTabChange={setOfficialApiTab}
+              modelControls={(
+                <div className="settings-row">
+                  <div className="settings-row-copy"><strong>模型类型</strong></div>
+                  <div className="settings-control-with-action">
+                    <span>性价比优先</span>
+                    <button type="button" className="inline-action" onClick={testImageConfig} disabled={testingImageModel}>
+                      {testingImageModel && <InlineSpinner />}
+                      {testingImageModel ? '测试中' : '测试'}
+                    </button>
+                  </div>
                 </div>
-                <select
-                  value={state.imageModel.image_ratio || '1:1'}
-                  onChange={(event) => updateImageModelConfig({ image_ratio: event.target.value as ImageModelRatio })}
-                >
-                  {agnesImageRatioOptions.map((option) => (
-                    <option value={option.value} key={option.value}>{option.label}</option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>并发上限</strong>
-                <span>全局生图 AI 请求同时执行的最大数量，超出后自动排队</span>
+              )}
+              rechargeRequested={configLoaded && rechargeRequested}
+              onRechargeRequestHandled={() => setRechargeRequested(false)}
+            />
+          ) : (
+            <>
+              <div className="settings-group-title">高级参数</div>
+              <div className="settings-list">
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>图片尺寸</strong>
+                    <span>{state.imageModel.provider === 'google-ai-studio'
+                      ? '使用 Google AI Studio 官方 imageSize 枚举'
+                      : state.imageModel.provider === 'comfyui'
+                        ? '尺寸会注入工作流的 Latent 节点（宽×高）'
+                        : state.imageModel.provider === 'agnes' && state.imageModel.model_name === 'agnes-image-2.1-flash'
+                          ? 'Agnes Image 2.1 Flash 使用 1K 至 4K 尺寸档位'
+                          : state.imageModel.provider === 'agnes'
+                            ? 'Agnes Image 2.0 Flash 使用官方支持的具体尺寸'
+                            : '使用 OpenAI Image API 官方常用尺寸枚举'}</span>
+                  </div>
+                  <select
+                    value={state.imageModel.image_size}
+                    onChange={(event) => updateImageModelConfig({ image_size: event.target.value as ImageModelSize })}
+                  >
+                    {!currentImageSizeSupported && (
+                      <option value={state.imageModel.image_size} disabled>
+                        {state.imageModel.image_size}（当前模型不支持，请重新选择）
+                      </option>
+                    )}
+                    {currentImageSizeOptions.map((option) => (
+                      <option value={option.value} key={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </label>
+                {state.imageModel.provider === 'agnes' && state.imageModel.model_name === 'agnes-image-2.1-flash' && (
+                  <label className="settings-row">
+                    <div className="settings-row-copy">
+                      <strong>图片宽高比</strong>
+                      <span>与 1K 至 4K 尺寸档位配合使用</span>
+                    </div>
+                    <select
+                      value={state.imageModel.image_ratio || '1:1'}
+                      onChange={(event) => updateImageModelConfig({ image_ratio: event.target.value as ImageModelRatio })}
+                    >
+                      {agnesImageRatioOptions.map((option) => (
+                        <option value={option.value} key={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>并发上限</strong>
+                    <span>全局生图 AI 请求同时执行的最大数量，超出后自动排队</span>
+                  </div>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={state.imageModel.concurrency_limit}
+                    placeholder="2"
+                    onChange={(event) => updateImageModelConfig({ concurrency_limit: parseImageConcurrencyLimitInput(event.target.value) })}
+                  />
+                </label>
+                {state.imageModel.provider !== 'comfyui' && (
+                <label className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>请求方式</strong>
+                    <span>{state.imageModel.provider === 'agnes'
+                      ? 'Agnes 生图接口使用普通请求'
+                      : '流式请求只影响后端调用方式，应用仍等待完整图片生成后继续流程'}</span>
+                  </div>
+                  <select
+                    value={state.imageModel.request_mode}
+                    onChange={(event) => updateImageModelConfig({ request_mode: event.target.value as AiRequestMode })}
+                  >
+                    {aiRequestModeOptions.map((option) => (
+                      <option value={option.value} key={option.value} disabled={state.imageModel.provider === 'agnes' && option.value === 'stream'}>
+                        {option.label}{state.imageModel.provider === 'agnes' && option.value === 'stream' ? '（Agnes 不支持）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                )}
+                {state.imageModel.provider === 'volcengine' && (
+                <div className="settings-row">
+                  <div className="settings-row-copy">
+                    <strong>去除AI生成水印</strong>
+                    <span>开启后生成的图片右下角不再添加“AI 生成”标识；请确保使用场景符合 AI 内容标识要求</span>
+                  </div>
+                  <div className="settings-action-cell">
+                    <AppSwitch aria-label="去除AI生成水印" checked={state.imageModel.image_watermark === false} onCheckedChange={(checked) => updateImageModelConfig({ image_watermark: !checked })} />
+                  </div>
+                </div>
+                )}
               </div>
-              <input
-                type="number"
-                min={1}
-                step={1}
-                value={state.imageModel.concurrency_limit}
-                placeholder="2"
-                onChange={(event) => updateImageModelConfig({ concurrency_limit: parseImageConcurrencyLimitInput(event.target.value) })}
-              />
-            </label>
-            {state.imageModel.provider !== 'comfyui' && (
-            <label className="settings-row">
-              <div className="settings-row-copy">
-                <strong>请求方式</strong>
-                <span>{state.imageModel.provider === 'agnes'
-                  ? 'Agnes 生图接口使用普通请求'
-                  : '流式请求只影响后端调用方式，应用仍等待完整图片生成后继续流程'}</span>
-              </div>
-              <select
-                value={state.imageModel.request_mode}
-                onChange={(event) => updateImageModelConfig({ request_mode: event.target.value as AiRequestMode })}
-              >
-                {aiRequestModeOptions.map((option) => (
-                  <option value={option.value} key={option.value} disabled={state.imageModel.provider === 'agnes' && option.value === 'stream'}>
-                    {option.label}{state.imageModel.provider === 'agnes' && option.value === 'stream' ? '（Agnes 不支持）' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-            )}
-          </div>
+            </>
+          )}
           {imageTestPreview && (
             <div className="image-test-preview">
               <div>
@@ -2649,20 +2620,30 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
                 <strong>当前版本 {appVersion || '...'}</strong>
               </div>
               <p>{updateStatusText}</p>
-              <button
-                type="button"
-                className="update-button"
-                disabled={updateBusy}
-                onClick={() => {
-                  if (updateStatus === 'downloaded') {
-                    void installDownloadedUpdate();
-                    return;
-                  }
-                  void checkForUpdates();
-                }}
-              >
-                {updateStatus === 'downloaded' ? '安装并重启' : updateBusy ? '检查中...' : '检查更新'}
-              </button>
+              <div className="about-update-actions">
+                <button
+                  type="button"
+                  className="update-button"
+                  disabled={updateBusy}
+                  onClick={() => {
+                    if (updateStatus === 'downloaded') {
+                      void installDownloadedUpdate();
+                      return;
+                    }
+                    void checkForUpdates();
+                  }}
+                >
+                  {updateStatus === 'downloaded' ? '安装并重启' : updateBusy ? '检查中...' : '检查更新'}
+                </button>
+                <button
+                  type="button"
+                  className="about-changelog-link"
+                  onClick={() => setChangelogOpen(true)}
+                >
+                  {changelogUnread ? <span className="about-changelog-dot" aria-hidden="true" /> : null}
+                  查看更新日志
+                </button>
+              </div>
             </article>
             <article className="about-info-card about-links-card">
               <span>信息与授权</span>
@@ -2748,6 +2729,11 @@ function SettingsPage({ onDeveloperModeChange, request, onRequestHandled, regist
         open={offlineLicenseDialogOpen}
         onOpenChange={setOfflineLicenseDialogOpen}
         onActivated={setLicenseStatus}
+      />
+      <ChangelogDialog
+        open={changelogOpen}
+        onOpenChange={setChangelogOpen}
+        onLoaded={markChangelogSeen}
       />
       {storageDialogOpen && <StorageSpaceDialog onClose={() => setStorageDialogOpen(false)} />}
       <FloatingToolbar groups={settingsToolbarGroups} label="设置保存工具条" />

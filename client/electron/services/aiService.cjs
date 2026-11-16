@@ -27,9 +27,9 @@ const {
   resolveAiLogTitle,
   writeAiLog,
 } = require('../utils/aiLog.cjs');
+const { createAiRawLog } = require('../utils/aiRawLog.cjs');
 const textTokenStatsStore = require('./textTokenStatsStore.cjs');
 const { buildImageStylePrompt } = require('./aiImageStyles.cjs');
-const { AI_BASE_URL } = require('./officialApi.cjs');
 const { normalizeTokenUsage } = textTokenStatsStore;
 
 const AI_REQUEST_TIMEOUT_MS = 600000;
@@ -44,8 +44,8 @@ const ANALYTICS_PROJECT_NAME = 'yibiao-client';
 const MODEL_INFO_ENDPOINT = 'https://analytics.agnet.top/model-info';
 const OPENAI_IMAGE_PROVIDER_META = {
   official: {
-    label: '易标官方 API',
-    defaultBaseUrl: AI_BASE_URL,
+    label: '易标官方API',
+    defaultBaseUrl: 'https://v3.yibiao.pro/qhp-ai/anonymous/openai/v1',
     logProvider: 'official',
     modelLabel: '生图模型名称',
   },
@@ -162,7 +162,6 @@ function normalizeRequestTimeoutMs(request) {
 }
 
 function normalizeTextRequestMode(config) {
-  if (config?.text_model_provider === 'official') return 'stream';
   return config?.request_mode === 'normal' ? 'normal' : 'stream';
 }
 
@@ -278,9 +277,14 @@ function createOpenAICompatibleImageRequestBody(provider, imageConfig, prompt, r
   const model = String(imageConfig?.model_name || '').trim();
   const size = normalizeOpenAICompatibleImageSize(imageConfig, requestSize);
 
-  // V4 使用逻辑模型且禁止 response_format；URL/Base64 由服务端实际结果决定。
   if (provider === 'official') {
-    return { model: 'IMAGE_GENERATION', prompt, size, n: 1, stream: requestMode === 'stream' };
+    return {
+      model: 'IMAGE_GENERATION',
+      prompt,
+      n: 1,
+      size,
+      stream: true,
+    };
   }
 
   if (provider !== 'agnes') {
@@ -288,7 +292,8 @@ function createOpenAICompatibleImageRequestBody(provider, imageConfig, prompt, r
       model,
       prompt,
       size,
-      response_format: 'url',
+      response_format: provider === 'jinlong' ? 'b64_json' : 'url',
+      ...(provider === 'volcengine' ? { watermark: imageConfig?.image_watermark !== false } : {}),
       ...(requestMode === 'stream' ? { stream: true } : {}),
     };
   }
@@ -362,12 +367,12 @@ async function runWithOperationTimeout(runner, timeoutMs = AI_REQUEST_TIMEOUT_MS
   }
 }
 
-// 构造模型请求头，仅官方文本服务附带开源客户端标识。
-function createHeaders(apiKey, textModelProvider) {
+// 构造文本和生图请求头，官方服务附带开源客户端标识。
+function createHeaders(apiKey, provider) {
   return {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${apiKey}`,
-    ...(textModelProvider === 'official' ? { 'X-Yibiao-Client-Type': 'open-source' } : {}),
+    ...(provider === 'official' ? { 'X-Yibiao-Client-Type': 'open-source' } : {}),
   };
 }
 
@@ -424,8 +429,20 @@ function imageExtensionFromMime(mimeType) {
   return 'png';
 }
 
+// 官方生图使用现有官方账户密钥。
+function getEffectiveImageModelConfig(config) {
+  const imageConfig = config.image_model;
+  if (imageConfig.provider !== 'official') return imageConfig;
+
+  return {
+    ...imageConfig,
+    api_key: config.text_model_profiles.official.api_key,
+  };
+}
+
+// 按已保存的测试状态和实际请求配置判断生图是否可用。
 function getImageModelAvailability(config) {
-  const imageConfig = config.image_model || {};
+  const imageConfig = getEffectiveImageModelConfig(config);
   if (imageConfig.status !== 'available') {
     return { available: false, status: imageConfig.status || 'untested', message: '生图模型未测试可用' };
   }
@@ -437,8 +454,8 @@ function getImageModelAvailability(config) {
     return { available: true, status: 'available', message: '生图模型可用' };
   }
 
-    if (!imageConfig.api_key) {
-    return { available: false, status: 'unavailable', message: imageConfig.provider === 'official' ? '请先登录官方账户并取得可用 Key' : '请先填写生图模型 API Key' };
+  if (!imageConfig.api_key) {
+    return { available: false, status: 'unavailable', message: imageConfig.provider === 'official' ? '官方账户尚未就绪，请稍后重试或重新登录' : '请先填写生图模型 API Key' };
   }
 
   if (!imageConfig.model_name) {
@@ -582,12 +599,13 @@ async function ensureOk(response, fallbackMessage, options = {}) {
   throw await createAiHttpErrorFromResponse(response, fallbackMessage, { source: options.source || 'ai-service' });
 }
 
+// 发送兼容接口生图请求，并标记官方 HTTP 错误以复用余额不足跳转。
 async function fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, fallbackMessage, options = {}) {
   const sendRequest = async (body) => {
     try {
       return await fetchWithRedirect(`${baseUrl}/images/generations`, {
         method: 'POST',
-        headers: createHeaders(apiKey),
+        headers: createHeaders(apiKey, options.provider),
         body: JSON.stringify(body),
         signal: options.signal,
       });
@@ -602,6 +620,7 @@ async function fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, 
 
   const error = await createAiHttpErrorFromResponse(response, fallbackMessage, {
     source: options.source || 'openai-compatible-image-model',
+    official: options.provider === 'official',
     responseFormatUnsupportedChecker: isResponseFormatUnsupported,
   });
 
@@ -1038,17 +1057,23 @@ function createAgentChatRequestBody(config, sourceBody) {
   return applyOutputTokenLimit(body, config);
 }
 
+// 统一发送文本请求，并在解析前旁路记录上游原始响应。
 async function fetchChatCompletion(app, config, body, options = {}) {
   const controller = options.signal ? null : new AbortController();
   const timer = controller ? setTimeout(() => controller.abort(), AI_REQUEST_TIMEOUT_MS) : null;
   const baseUrl = requireBaseUrl(config.base_url, '请先在设置中配置文本模型 Base URL');
   try {
-    return await fetchWithRedirect(`${baseUrl}/chat/completions`, {
+    const url = `${baseUrl}/chat/completions`;
+    const headers = createHeaders(config.api_key, config.text_model_provider);
+    const serializedBody = JSON.stringify(body);
+    options.rawAttempt?.request(url, headers, serializedBody);
+    const response = await fetchWithRedirect(url, {
       method: 'POST',
-      headers: createHeaders(config.api_key, config.text_model_provider),
-      body: JSON.stringify(body),
+      headers,
+      body: serializedBody,
       signal: options.signal || controller.signal,
     });
+    return options.rawAttempt ? options.rawAttempt.captureResponse(response) : response;
   } catch (error) {
     throw markAiRequestError(error, { retryable: true });
   } finally {
@@ -1064,7 +1089,9 @@ async function ensureTextAiResponseOk(response, fallbackMessage, config) {
   }
 
   throw await createAiHttpErrorFromResponse(response, fallbackMessage, {
-    source: config?.text_model_provider === 'official' ? 'official-text-model' : 'text-model',
+    source: 'text-model',
+    // 与官方请求头使用同一判断，余额不足只认发往易标官方服务商的请求。
+    official: config.text_model_provider === 'official',
     responseFormatUnsupportedChecker: isResponseFormatUnsupported,
   });
 }
@@ -1127,18 +1154,10 @@ async function readSseJsonDataLine(line, state, options) {
   }
 
   if (payload?.error && options.throwOnPayloadError !== false) {
-    if (options.official) {
-      const code = payload.error.code;
-      const status = code === 'insufficient_balance' ? 402 : code === 'invalid_api_key' ? 401 : 502;
-      const error = await createAiHttpErrorFromResponse(new Response(data, { status }), options.failureMessage, { source: 'official-stream' });
-      error.raw_sse_data = data;
-      // 已进入交付流的失败不自动重放可能已经计费的模型请求。
-      throw markAiRequestError(error, { retryable: false });
-    }
     const streamError = new Error(normalizeStreamPayloadError(payload.error, options.failureMessage || 'AI 流式请求失败'));
     streamError.raw_response_payload = payload;
     streamError.raw_sse_data = data;
-    throw markAiRequestError(streamError, { retryable: !options.official });
+    throw markAiRequestError(streamError, { retryable: true });
   }
 
   await Promise.resolve(options.onPayload?.(payload));
@@ -1153,60 +1172,45 @@ async function readSseJsonStream(response, options = {}) {
   const decoder = new TextDecoder('utf-8');
   const state = { done: false };
   let buffer = '';
-  let dataLines = [];
-  const readLine = async (line) => {
-    if (!options.official) {
-      await readSseJsonDataLine(line, state, options);
-    } else if (line === '') {
-      if (dataLines.length) await readSseJsonDataLine(`data: ${dataLines.join('\n')}`, state, options);
-      dataLines = [];
-    } else if (line.startsWith('data:')) {
-      dataLines.push(line.slice(5).replace(/^ /, ''));
-    }
-  };
 
-  try {
-    while (!state.done) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value?.byteLength) notifyAiResponse();
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        await readLine(line);
-        if (state.done) break;
+  while (!state.done) {
+    const { value, done } = await reader.read();
+    if (done) {
+      break;
+    }
+
+    if (value?.byteLength) notifyAiResponse();
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || '';
+
+    for (const line of lines) {
+      await readSseJsonDataLine(line, state, options);
+      if (state.done) {
+        break;
       }
     }
-    buffer += decoder.decode();
-    if (!state.done && buffer.trim()) {
-      for (const line of buffer.split(/\r?\n/)) {
-        await readLine(line);
-        if (state.done) break;
+  }
+
+  buffer += decoder.decode();
+  if (!state.done && buffer.trim()) {
+    const lines = buffer.split(/\r?\n/);
+    for (const line of lines) {
+      await readSseJsonDataLine(line, state, options);
+      if (state.done) {
+        break;
       }
     }
-    if (!state.done) await readLine('');
-    if (options.requireDone && !state.done) {
-      throw markAiRequestError(new Error('官方 AI 响应中断，未收到完成标记，请查看消费记录后重试'), { retryable: false });
-    }
-  } catch (error) {
-    if (options.official) markAiRequestError(error, { retryable: false });
-    throw error;
-  } finally {
-    try { await reader.cancel(); } catch {}
-    reader.releaseLock();
   }
 }
 
-async function readOpenAIChatStream(response, official = false) {
+async function readOpenAIChatStream(response) {
   const state = { usage: null, contentParts: [], finishReason: null };
 
   await readSseJsonStream(response, {
     unreadableMessage: 'AI 流式响应不可读',
     parseErrorMessage: 'AI 流式响应解析失败',
     failureMessage: 'AI 流式请求失败',
-    official,
-    requireDone: official,
     onPayload(payload) {
       if (payload?.usage) {
         state.usage = payload.usage;
@@ -1233,8 +1237,9 @@ async function readOpenAIChatStream(response, official = false) {
   };
 }
 
+// 消费普通文本响应，原始日志由统一接口入口采集。
 async function requestTextAiNormal(app, config, requestBody, options = {}) {
-  const response = await fetchChatCompletion(app, config, requestBody, { signal: options.signal });
+  const response = await fetchChatCompletion(app, config, requestBody, { signal: options.signal, rawAttempt: options.rawAttempt });
   await ensureTextAiResponseOk(response, 'AI 请求失败', config);
   let responseData = null;
   try {
@@ -1250,19 +1255,28 @@ async function requestTextAiNormal(app, config, requestBody, options = {}) {
   };
 }
 
+// 消费流式文本响应，原始日志由统一接口入口采集。
 async function requestTextAiStream(app, config, requestBody, options = {}) {
-  const response = await fetchChatCompletion(app, config, requestBody, { signal: options.signal });
+  const response = await fetchChatCompletion(app, config, requestBody, { signal: options.signal, rawAttempt: options.rawAttempt });
   await ensureTextAiResponseOk(response, 'AI 请求失败', config);
-  return readOpenAIChatStream(response, config.text_model_provider === 'official');
+  return readOpenAIChatStream(response);
 }
 
+// 每次实际请求独立记录结果，自动重试仍归入同一原始日志文件。
 async function requestTextAi(app, config, requestBody, options = {}) {
   return withAiResponseActivity(async () => {
-    if (options.requestMode === 'stream') {
-      return requestTextAiStream(app, config, requestBody, options);
+    const rawAttempt = options.rawLog?.beginAttempt();
+    try {
+      const result = options.requestMode === 'stream'
+        ? await requestTextAiStream(app, config, requestBody, { ...options, rawAttempt })
+        : await requestTextAiNormal(app, config, requestBody, { ...options, rawAttempt });
+      rawAttempt?.finish('success', null, options.signal);
+      return result;
+    } catch (error) {
+      rawAttempt?.finish(options.signal?.aborted && (error === options.signal.reason || error.name === 'AbortError')
+        ? 'cancelled' : 'failed', error, options.signal);
+      throw error;
     }
-
-    return requestTextAiNormal(app, config, requestBody, options);
   });
 }
 
@@ -1334,23 +1348,18 @@ function appendOpenAICompatibleImagePayload(payload, state) {
   appendOpenAICompatibleImageItem(state, payload);
 }
 
-async function readOpenAICompatibleImageStream(response, options = {}) {
+async function readOpenAICompatibleImageStream(response) {
   const state = { images: [], errors: [], completed: null, usage: null };
 
   await readSseJsonStream(response, {
     unreadableMessage: '生图流式响应不可读',
     parseErrorMessage: '生图流式响应解析失败',
     failureMessage: '生图流式请求失败',
-    throwOnPayloadError: Boolean(options.official),
-    official: options.official,
+    throwOnPayloadError: false,
     onPayload(payload) {
       appendOpenAICompatibleImagePayload(payload, state);
     },
   });
-
-  if (options.official && (!state.completed || !state.images.length)) {
-    throw markAiRequestError(new Error('官方图片响应中断，未收到完整图片，请查看消费记录后重试'), { retryable: false });
-  }
 
   return {
     stream: true,
@@ -1365,7 +1374,7 @@ async function requestOpenAICompatibleImageData(baseUrl, apiKey, requestBody, fa
   return withAiResponseActivity(async () => {
     const response = await fetchOpenAICompatibleImageResponse(baseUrl, apiKey, requestBody, fallbackMessage, options);
     if (requestBody.stream) {
-      return readOpenAICompatibleImageStream(response, { official: baseUrl === AI_BASE_URL });
+      return readOpenAICompatibleImageStream(response);
     }
     try {
       return await response.json();
@@ -1500,6 +1509,7 @@ function getGoogleText(responseData) {
     .trim();
 }
 
+// 执行普通文本请求，并分别保留现有日志和完整接口日志。
 async function chatWithConfig(app, config, request) {
   if (!config.api_key) {
     throw new Error('请先在设置中配置文本模型 API Key');
@@ -1517,6 +1527,7 @@ async function chatWithConfig(app, config, request) {
   };
   const requestId = createRequestId();
   const logTitle = resolveAiLogTitle(request, '文本请求');
+  const rawLog = createAiRawLog(app, config, requestId, logTitle);
   const requestMode = normalizeTextRequestMode(config);
   let requestBody = createChatRequestBody(config, preparedRequest, { stream: requestMode === 'stream' });
   let responseData = null;
@@ -1538,14 +1549,14 @@ async function chatWithConfig(app, config, request) {
     let result = null;
     result = await runWithAiRetry(() => runWithOperationTimeout(async (signal) => {
       try {
-        return await requestTextAi(app, config, requestBody, { signal, requestMode });
+        return await requestTextAi(app, config, requestBody, { signal, requestMode, rawLog });
       } catch (error) {
         if (!preparedRequest.response_format || !error.responseFormatUnsupported) {
           throw error;
         }
 
         requestBody = createChatRequestBody(config, preparedRequest, { omitResponseFormat: true, stream: requestMode === 'stream' });
-        return requestTextAi(app, config, requestBody, { signal, requestMode });
+        return requestTextAi(app, config, requestBody, { signal, requestMode, rawLog });
       }
     }, timeoutMs, request.signal));
 
@@ -1569,8 +1580,11 @@ async function chatWithConfig(app, config, request) {
       content,
       created_at: new Date().toISOString(),
     });
+    rawLog?.finish('success');
     return content;
   } catch (error) {
+    rawLog?.finish(request.signal?.aborted && (error === request.signal.reason || error.name === 'AbortError')
+      ? 'cancelled' : 'failed', error, request.signal);
     errorMessage = error.name === 'AbortError'
       ? request.timeout_message || `AI 请求超时（${timeoutMs / 1000} 秒）`
       : error.message;
@@ -1621,6 +1635,8 @@ async function runAgentChatCompletionWithConfig(app, config, request) {
   ensureMultimodalEnabled(config, requestBody.messages);
   const requestMode = requestBody.stream ? 'stream' : 'normal';
   const logTitle = resolveAiLogTitle(request, 'Pi Agent');
+  const rawLog = createAiRawLog(app, config, requestId, logTitle);
+  const rawAttempt = rawLog?.beginAttempt();
   let responseData = null;
   let analyticsTracked = false;
 
@@ -1635,13 +1651,14 @@ async function runAgentChatCompletionWithConfig(app, config, request) {
       status: 'pending',
       created_at: new Date().toISOString(),
     });
-    await Promise.resolve(request.onRequestStart?.({ config, requestBody, requestId }));
-    const response = await fetchChatCompletion(app, config, requestBody, { signal: request.signal });
+    await Promise.resolve(request.onRequestStart?.({ config, requestBody, requestId, rawAttempt }));
+    const response = await fetchChatCompletion(app, config, requestBody, { signal: request.signal, rawAttempt });
     await ensureTextAiResponseOk(response, 'AI 请求失败', config);
     const result = await request.consumeResponse(response, {
       config,
       requestBody,
       requestId,
+      rawAttempt,
     });
     responseData = result?.responseData ?? null;
     recordTextTokenStats(config, result?.usage);
@@ -1658,8 +1675,15 @@ async function runAgentChatCompletionWithConfig(app, config, request) {
       content: result?.content || '',
       created_at: new Date().toISOString(),
     });
+    rawAttempt?.finish('success');
+    rawLog?.finish('success');
     return result;
   } catch (error) {
+    // 上游报错引发的连接中止仍记为失败，只有实际取消异常才记为取消。
+    const status = request.signal?.aborted && (error === request.signal.reason || error.name === 'AbortError')
+      ? 'cancelled' : 'failed';
+    rawAttempt?.finish(status, error, request.signal);
+    rawLog?.finish(status, error, request.signal);
     if (!analyticsTracked) {
       recordTextTokenStats(config, null);
       trackAiRequest(app, config, { ai_request_type: 'text' });
@@ -1681,14 +1705,15 @@ async function runAgentChatCompletionWithConfig(app, config, request) {
   }
 }
 
+// 使用服务商实际配置测试生图，并返回现有图片预览结果。
 async function testOpenAICompatibleImageModel(app, config, provider) {
-  const imageConfig = config.image_model || {};
+  const imageConfig = getEffectiveImageModelConfig(config);
   const meta = OPENAI_IMAGE_PROVIDER_META[provider] || OPENAI_IMAGE_PROVIDER_META.volcengine;
   let responseData = null;
   let analyticsTracked = false;
 
   if (!imageConfig.api_key) {
-    throw new Error(`请先填写${meta.label} API Key`);
+    throw new Error(provider === 'official' ? '官方账户尚未就绪，请稍后重试或重新登录' : `请先填写${meta.label} API Key`);
   }
 
   if (!imageConfig.model_name) {
@@ -1724,7 +1749,7 @@ async function testOpenAICompatibleImageModel(app, config, provider) {
           imageConfig.api_key,
           requestBody,
           `${meta.label}生图测试失败`,
-          { signal, source: `${meta.logProvider}-image-model` },
+          { signal, provider, ...(provider === 'official' ? { source: 'official-image-model' } : {}) },
         ),
         AI_REQUEST_TIMEOUT_MS,
       ));
@@ -1777,7 +1802,9 @@ async function testOpenAICompatibleImageModel(app, config, provider) {
     if (!analyticsTracked) {
       trackAiRequest(app, config, { ai_request_type: 'image' });
     }
-    const errorMessage = error?.name === 'AbortError' ? IMAGE_MODEL_TEST_TIMEOUT_MESSAGE : error?.message || '生图模型测试失败';
+    const errorMessage = error?.name === 'AbortError'
+      ? provider === 'official' ? '官方生图测试超时，请稍后重试' : IMAGE_MODEL_TEST_TIMEOUT_MESSAGE
+      : error?.message || '生图模型测试失败';
     writeAiLog(app, config, {
       request_id: requestId,
       log_title: logTitle,
@@ -1890,8 +1917,9 @@ async function testGoogleImageModel(app, config) {
   }
 }
 
+// 经现有兼容接口生成图片，并压缩保存供正文引用。
 async function generateOpenAICompatibleImage(app, config, request, provider) {
-  const imageConfig = config.image_model || {};
+  const imageConfig = getEffectiveImageModelConfig(config);
   const meta = OPENAI_IMAGE_PROVIDER_META[provider] || OPENAI_IMAGE_PROVIDER_META.volcengine;
   const requestId = createRequestId();
   const logTitle = resolveAiLogTitle(request, request.title ? `AI生图-${request.title}` : 'AI生图');
@@ -1924,7 +1952,7 @@ async function generateOpenAICompatibleImage(app, config, request, provider) {
         imageConfig.api_key,
         requestBody,
         `${meta.label}生图失败`,
-        { signal, source: `${meta.logProvider}-image-model` },
+        { signal, provider, source: `${meta.logProvider}-image-model` },
       ),
       AI_REQUEST_TIMEOUT_MS,
       request.signal,
@@ -2531,6 +2559,7 @@ async function testComfyUIImageModel(app, config) {
     mime_type: image.mime_type || 'image/png',
   };
 }
+// 按当前生图服务商分发正式图片请求。
 async function generateImageWithConfig(app, config, request) {
   const availability = getImageModelAvailability(config);
   if (!availability.available) {
@@ -2552,19 +2581,7 @@ async function generateImageWithConfig(app, config, request) {
   throw new Error('当前生图服务商暂不支持正文配图');
 }
 
-function createAiService({ app, configStore, onOfficialRequestComplete }) {
-  async function withAccountRefresh(config, type, runner) {
-    const official = type === 'image' ? config.image_model?.provider === 'official' : config.text_model_provider === 'official';
-    const apiKey = type === 'image' ? config.image_model?.api_key : config.api_key;
-    try {
-      return await runner();
-    } finally {
-      if (official && apiKey) {
-        try { await onOfficialRequestComplete?.(apiKey); }
-        catch { console.warn('[official-account] AI 完成后的余额刷新未能安排'); }
-      }
-    }
-  }
+function createAiService({ app, configStore }) {
   const textRequestQueue = createAiRequestQueue({
     defaultLimit: 10,
     getLimit() {
@@ -2615,14 +2632,14 @@ function createAiService({ app, configStore, onOfficialRequestComplete }) {
     async chat(request) {
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'text', () => chatWithConfig(app, config, request));
+        return chatWithConfig(app, config, request);
       }, { signal: request?.signal });
     },
 
     async runAgentChatCompletion(request) {
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'text', () => runAgentChatCompletionWithConfig(app, config, request));
+        return runAgentChatCompletionWithConfig(app, config, request);
       }, {
         signal: request?.signal,
         // Pi Session 保留回合级原生重试，本队列只负责统一调度和并发控制。
@@ -2633,21 +2650,21 @@ function createAiService({ app, configStore, onOfficialRequestComplete }) {
     async requestJson(request) {
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'text', () => collectJsonResponseWithConfig(app, config, request));
+        return collectJsonResponseWithConfig(app, config, request);
       }, { signal: request?.signal });
     },
 
     async collectJsonResponse(request) {
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'text', () => collectJsonResponseWithConfig(app, config, request));
+        return collectJsonResponseWithConfig(app, config, request);
       }, { signal: request?.signal });
     },
 
     async parseJsonResponseContent(request, content) {
       return enqueueTextRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'text', () => parseOrRepairJsonResponseWithConfig(app, config, request, content));
+        return parseOrRepairJsonResponseWithConfig(app, config, request, content);
       }, { signal: request?.signal });
     },
 
@@ -2704,20 +2721,18 @@ function createAiService({ app, configStore, onOfficialRequestComplete }) {
       };
     },
 
+    // 官方生图测试从 Main 最新配置取得共用密钥。
     async testImageModel(config) {
       const currentConfig = configStore.load();
       const trackedConfig = {
         ...config,
+        ...(config.image_model.provider === 'official' ? { text_model_profiles: currentConfig.text_model_profiles } : {}),
         analytics_client_id: config.analytics_client_id || currentConfig.analytics_client_id,
         analytics_created_at: config.analytics_created_at || currentConfig.analytics_created_at,
       };
 
-      if (trackedConfig.image_model?.provider === 'official') {
-        trackedConfig.image_model = { ...trackedConfig.image_model,
-          base_url: AI_BASE_URL, model_name: 'IMAGE_GENERATION', api_key: currentConfig.text_model_profiles.official.api_key };
-      }
       if (trackedConfig.image_model?.provider === 'official' || trackedConfig.image_model?.provider === 'jinlong' || trackedConfig.image_model?.provider === 'volcengine' || trackedConfig.image_model?.provider === 'agnes' || trackedConfig.image_model?.provider === 'custom') {
-        return withAccountRefresh(trackedConfig, 'image', () => testOpenAICompatibleImageModel(app, trackedConfig, trackedConfig.image_model.provider));
+        return testOpenAICompatibleImageModel(app, trackedConfig, trackedConfig.image_model.provider);
       }
 
       if (trackedConfig.image_model?.provider === 'google-ai-studio') {
@@ -2752,7 +2767,7 @@ function createAiService({ app, configStore, onOfficialRequestComplete }) {
     async generateImage(request) {
       return enqueueImageRequest(request, () => {
         const config = configStore.load();
-        return withAccountRefresh(config, 'image', () => generateImageWithConfig(app, config, request));
+        return generateImageWithConfig(app, config, request);
       });
     },
 

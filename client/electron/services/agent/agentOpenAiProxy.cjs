@@ -9,10 +9,10 @@ const {
   markAiRequestError,
 } = require('../../utils/aiRetry.cjs');
 const {
-  createAiHttpErrorFromResponse,
   emitAiHttpErrorToWindows,
 } = require('../../utils/aiHttpError.cjs');
 const { normalizeTokenUsage } = require('../textTokenStatsStore.cjs');
+const { markPiRetryableErrorMessage } = require('../pi/piRetryErrorNormalizer.cjs');
 
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const DEFAULT_NORMAL_REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
@@ -569,17 +569,16 @@ function createStreamResponseData(content, usage, streamMeta) {
   };
 }
 
-function createSseResponseCollector(official = false) {
+function createSseResponseCollector() {
   let buffer = '';
   let usage = null;
   let parsedEventCount = 0;
   let sawDone = false;
   let streamError = null;
-  let dataLines = [];
   const contentParts = [];
   const finishReasons = [];
 
-  function processData(line) {
+  function processLine(line) {
     const trimmed = String(line || '').trim();
     if (!trimmed.startsWith('data:')) return;
 
@@ -603,23 +602,13 @@ function createSseResponseCollector(official = false) {
         const source = payload.error;
         streamError = {
           type: String(source?.type || source?.code || payload?.type || 'stream_error'),
-          code: String(source?.code || ''),
           message: String(source?.message || payload?.message || (typeof source === 'string' ? source : JSON.stringify(source))),
         };
       }
       appendPayloadContent(payload, contentParts);
     } catch {
-      if (official) streamError = { type: 'stream_error', code: 'AI_STREAM_INVALID', message: '官方 AI 流式响应解析失败' };
       // 单行解析失败不影响流式转发。
     }
-  }
-
-  function processLine(line) {
-    if (!official) { processData(line); return; }
-    if (line === '') {
-      if (dataLines.length) processData(`data: ${dataLines.join('\n')}`);
-      dataLines = [];
-    } else if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''));
   }
 
   return {
@@ -634,7 +623,6 @@ function createSseResponseCollector(official = false) {
         buffer.split(/\r?\n/).forEach(processLine);
       }
       buffer = '';
-      if (official) processLine('');
       const content = contentParts.join('').trim();
       const streamMeta = {
         parsed_event_count: parsedEventCount,
@@ -653,6 +641,57 @@ function createSseResponseCollector(official = false) {
   };
 }
 
+// 与 OpenAI SDK 取 APIError 文案的方式一致，保证 Pi 看到的错误以重试标记开头。
+function markRetryableUpstreamError(error) {
+  if (error && typeof error === 'object' && !Array.isArray(error)) {
+    const message = error.message
+      ? (typeof error.message === 'string' ? error.message : JSON.stringify(error.message))
+      : JSON.stringify(error);
+    return { ...error, message: markPiRetryableErrorMessage(message) };
+  }
+  return { message: markPiRetryableErrorMessage(typeof error === 'string' ? error : JSON.stringify(error)) };
+}
+
+function markRetryableStreamErrorLine(line) {
+  if (!line.includes('"error"')) return line;
+  const lineEnd = line.endsWith('\r') ? '\r' : '';
+  const trimmed = (lineEnd ? line.slice(0, -1) : line).trim();
+  if (!trimmed.startsWith('data:')) return line;
+
+  let payload = null;
+  try {
+    payload = JSON.parse(trimmed.slice(5).trim());
+  } catch {
+    return line;
+  }
+  if (!payload || typeof payload !== 'object' || !payload.error) return line;
+  return `data: ${JSON.stringify({ ...payload, error: markRetryableUpstreamError(payload.error) })}${lineEnd}`;
+}
+
+// 上游在 HTTP 200 流中途返回的 error 事件是上游故障：转发给 Pi 前标为可重试，由 Pi 丢弃该轮后自动重试；
+// 界面和任务状态由 restorePiErrorMessage() 还原原文，用量与日志采集仍读取上游原始数据。
+function createRetryableStreamErrorRewriter() {
+  const encoder = new TextEncoder();
+  let pending = '';
+  const rewrite = (text) => encoder.encode(text.split('\n').map(markRetryableStreamErrorLine).join('\n'));
+
+  return {
+    push(text) {
+      pending += text;
+      const end = pending.lastIndexOf('\n');
+      if (end < 0) return null;
+      const complete = pending.slice(0, end + 1);
+      pending = pending.slice(end + 1);
+      return rewrite(complete);
+    },
+    flush() {
+      const rest = pending;
+      pending = '';
+      return rest ? rewrite(rest) : null;
+    },
+  };
+}
+
 function createUsageCapturingStream(source, onDone, options = {}) {
   if (!source?.getReader) return source;
   // ReadableStream 可由不同异步链拉取，创建时固定这条模型请求的归属。
@@ -660,21 +699,29 @@ function createUsageCapturingStream(source, onDone, options = {}) {
 
   const reader = source.getReader();
   const decoder = new TextDecoder('utf-8');
-  const collector = createSseResponseCollector(options.official);
+  const collector = createSseResponseCollector();
+  const rewriter = createRetryableStreamErrorRewriter();
 
   return new ReadableStream({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          collector.push(decoder.decode());
-          await Promise.resolve(onDone(collector.flush()));
-          options.onDone?.();
-          controller.close();
-          return;
-        }
+        // 按行转发时上游块可能不含完整行；本次 pull 未入队时不会被再次调用，须读到可转发的数据或流结束。
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            const tail = decoder.decode();
+            collector.push(tail);
+            const downstreamTail = rewriter.push(tail);
+            if (downstreamTail) controller.enqueue(downstreamTail);
+            const downstreamRest = rewriter.flush();
+            if (downstreamRest) controller.enqueue(downstreamRest);
+            await Promise.resolve(onDone(collector.flush()));
+            options.onDone?.();
+            controller.close();
+            return;
+          }
 
-        if (value) {
+          if (!value) continue;
           options.onChunk?.(value);
           if (value.byteLength) notifyAiResponse(aiActivity);
           options.onActivity?.({
@@ -685,8 +732,13 @@ function createUsageCapturingStream(source, onDone, options = {}) {
             activity: false,
             meta: { bytes: value.byteLength || value.length || 0 },
           });
-          collector.push(decoder.decode(value, { stream: true }));
-          controller.enqueue(value);
+          const text = decoder.decode(value, { stream: true });
+          collector.push(text);
+          const downstream = rewriter.push(text);
+          if (downstream) {
+            controller.enqueue(downstream);
+            return;
+          }
         }
       } catch (error) {
         collector.push(decoder.decode());
@@ -696,7 +748,7 @@ function createUsageCapturingStream(source, onDone, options = {}) {
     },
     async cancel(reason) {
       collector.push(decoder.decode());
-      await options.onCancel?.(reason, collector.flush());
+      options.onCancel?.(reason, collector.flush());
       try { await reader.cancel(reason); } catch {}
     },
   });
@@ -763,7 +815,8 @@ function recordAgentAiFailure({ app, config, runtimeMeta, requestId, requestBody
   });
 }
 
-async function prepareProxyResponse({ app, config, runtimeMeta, requestId, requestBody, downstreamWantsStream, response, startedAt, attempt, diagnostics, onActivity, activityContext, streamTimeout }) {
+// 准备下游响应，完整接口日志另存代理错误和中断原因。
+async function prepareProxyResponse({ app, config, runtimeMeta, requestId, requestBody, downstreamWantsStream, response, startedAt, attempt, diagnostics, onActivity, activityContext, streamTimeout, rawAttempt }) {
   const stream = Boolean(requestBody.stream);
 
   if (stream) {
@@ -780,10 +833,18 @@ async function prepareProxyResponse({ app, config, runtimeMeta, requestId, reque
       resolveCompletion = resolve;
       rejectCompletion = reject;
     });
-    const finalizeStreamFailure = (error, capture) => {
+    // 原始响应已单独采集，此处补充上游错误与本地中断的对应关系。
+    const finalizeStreamFailure = (error, capture, interruptionError) => {
       if (streamFinalized) return;
       streamFinalized = true;
       streamTimeout?.clear?.();
+      rawAttempt?.record('proxy_error', {
+        upstream_error: capture?.streamError || null,
+        error: { name: error?.name, message: safeErrorMessage(error), code: error?.code },
+        interruption_error: interruptionError
+          ? { name: interruptionError.name, message: safeErrorMessage(interruptionError), code: interruptionError.code }
+          : null,
+      });
       recordAgentAiFailure({
         app,
         config,
@@ -808,25 +869,14 @@ async function prepareProxyResponse({ app, config, runtimeMeta, requestId, reque
       });
       rejectCompletion(error);
     };
-    const official = config.text_model_provider === 'official';
-    const createStreamFailure = async (capture, fallbackMessage) => {
-      let error;
-      if (official && capture?.streamError) {
-        const code = capture.streamError.code;
-        error = await createAiHttpErrorFromResponse(new Response(JSON.stringify({ error: capture.streamError }), {
-          status: code === 'insufficient_balance' ? 402 : code === 'invalid_api_key' ? 401 : 502,
-        }), fallbackMessage, { source: 'official-agent-stream' });
-      } else error = new Error(capture?.streamError?.message || fallbackMessage);
-      markAiRequestError(error, { retryable: !official });
-      error.code = capture?.streamError?.code || capture?.streamError?.type || 'AI_STREAM_INCOMPLETE';
-      error.officialStream = official;
+    const createStreamFailure = (capture, fallbackMessage) => {
+      const error = markAiRequestError(new Error(capture?.streamError?.message || fallbackMessage), { retryable: true });
+      error.code = capture?.streamError?.type || 'AI_STREAM_INCOMPLETE';
       return error;
     };
-    const body = createUsageCapturingStream(response.body, async (capture) => {
-      if (capture.streamError || (official && !capture.streamMeta.saw_done)) {
-        const error = await createStreamFailure(capture, '官方 AI 响应中断，未收到完成标记');
-        finalizeStreamFailure(error, capture);
-        if (official) throw error;
+    const body = createUsageCapturingStream(response.body, (capture) => {
+      if (capture.streamError) {
+        finalizeStreamFailure(createStreamFailure(capture, 'AI 流式响应返回错误'), capture);
         return;
       }
       if (streamFinalized) return;
@@ -856,24 +906,22 @@ async function prepareProxyResponse({ app, config, runtimeMeta, requestId, reque
       streamTimeout?.clear?.();
       resolveCompletion(capture);
     }, {
-      official,
       onChunk: () => streamTimeout?.touch?.(),
       onActivity: (event) => emitProxyActivity(onActivity, activityContext, {
         ...event,
         meta: { ...(event.meta || {}), request_id: requestId, attempt, stream: true },
       }),
       onDone: () => streamTimeout?.clear?.(),
-      onCancel: async (reason, capture) => finalizeStreamFailure(
-        await createStreamFailure(capture, safeErrorMessage(reason || 'AI 流式响应在完成前被取消')), capture,
+      onCancel: (reason, capture) => finalizeStreamFailure(
+        createStreamFailure(capture, safeErrorMessage(reason || 'AI 流式响应在完成前被取消')),
+        capture,
       ),
-      onError: (error, capture) => {
-        if (official) {
-          markAiRequestError(error, { retryable: false });
-          error.officialStream = true;
-          error.code ||= 'AI_STREAM_INCOMPLETE';
-        }
-        finalizeStreamFailure(error, capture);
-      },
+      // 流中已收到上游报错时，Pi 随后断开连接造成的中止不是失败原因，日志记录上游报错。
+      onError: (error, capture) => finalizeStreamFailure(
+        capture?.streamError ? createStreamFailure(capture, safeErrorMessage(error)) : error,
+        capture,
+        error,
+      ),
     });
 
     return {
@@ -1072,6 +1120,7 @@ async function requestAgentChatCompletion({ app, aiService, runtimeMeta, openAiB
             onActivity,
             activityContext,
             streamTimeout: requestBody.stream ? timeout : null,
+            rawAttempt: context.rawAttempt,
           });
           const [, capture] = await Promise.all([
             consumeResponse(prepared.response),
@@ -1324,13 +1373,7 @@ function createAgentOpenAiProxy({
           },
         });
       } else {
-        try {
-          // 官方流意外 EOF 不能被 Pi 当作正常完成；补发明确错误，原始错误帧已透传时不重复。
-          if (error.officialStream && ['AI_STREAM_INCOMPLETE', 'AI_STREAM_INVALID'].includes(error.code) && !res.writableEnded) {
-            res.write(`data: ${JSON.stringify({ error: { message: error.message, code: error.code } })}\n\n`);
-          }
-          res.end();
-        } catch {}
+        try { res.end(); } catch {}
       }
     }
   });

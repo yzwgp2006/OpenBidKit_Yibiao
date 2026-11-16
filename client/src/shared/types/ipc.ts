@@ -1,15 +1,17 @@
 import type { AiHttpErrorPayload, ChatCompletionRequest, JsonCompletionRequest } from './ai';
-import type { OfficialPage, OfficialPageQuery, OfficialRefund, OfficialInvoice, OfficialTransactionsPage, OfficialInvoiceApplicationInput, OfficialInvoiceInfo, OfficialAccountState, OfficialEmailCredentials, OfficialEmailPurpose, OfficialRechargeOption, OfficialRechargeOrder } from './officialAccount';
+import type { OfficialConsumeRecord, OfficialInvoiceApplication, OfficialInvoiceApplicationInput, OfficialInvoiceInfo, OfficialAccountState, OfficialEmailCredentials, OfficialEmailPurpose, OfficialPage, OfficialPageQuery, OfficialRechargeOption, OfficialRechargeOrder } from './officialAccount';
 import type { DuplicateCheckWorkspacePatch, DuplicateCheckWorkspaceState, FileSelectionResult } from './bid';
 import type { ClientConfig, ConfigSaveResult, ImageModelTestResult, ModelInfoResult, ModelListResult, UpdateChannel } from './config';
 import type { KnowledgeAnalysisSnapshot, KnowledgeBaseEvent, KnowledgeBaseIndex, KnowledgeBaseIndexMutationResult, KnowledgeBaseMutationResult, KnowledgeBaseSearchRequest, KnowledgeBaseSearchPage, KnowledgeBaseRetryDocumentResult, KnowledgeBaseStartMatchingResult, KnowledgeBaseUploadResult, KnowledgeDocument, KnowledgeFolder, KnowledgeItem } from '../../features/knowledge-base/types';
 import type { RejectionCheckWorkspacePatch, RejectionCheckWorkspaceState, RejectionDocumentRole } from '../../features/rejection-check/types';
 import type { BlindCheckCredentialWord, BlindCheckPreset, BlindCheckProfile, BlindCheckTenderSources, BlindCheckWorkspacePatch, BlindCheckWorkspaceState } from '../../features/blind-check/types';
-import type { BidAnalysisMode, BidAnalysisTaskState, BidSectionMode, ContentGenerationOptions, ContentGenerationPlanState, ContentGenerationProgressDetail, ContentGenerationRuntimeState, ContentGenerationSectionState, DetectedBidSection, GlobalFactGroupState, SaveOutlineRequest, SaveOutlineSelectionRequest, TechnicalPlanGenerationConfig, TechnicalPlanState, TechnicalPlanStep } from '../../features/technical-plan/types';
+import type { BidAnalysisMode, BidAnalysisTaskState, BidSectionMode, BidTemplateInspection, BusinessFillReview, BusinessFillReviewSubmission, ContentGenerationOptions, ContentGenerationPlanState, ContentGenerationProgressDetail, ContentGenerationRuntimeState, ContentGenerationSectionState, DetectedBidSection, GlobalFactGroupState, SaveOutlineRequest, SaveOutlineSelectionRequest, TechnicalPlanGenerationConfig, TechnicalPlanState, TechnicalPlanStep } from '../../features/technical-plan/types';
 import type { FeasibilityProjectInfo, FeasibilityReportState, FeasibilityReportStep, FeasibilitySaveOutlineRequest, FeasibilitySourceFile } from '../../features/feasibility-report/types';
 import type { CredentialCertificate, CredentialEmployee, CredentialImageFieldKey, CredentialLibraryImportResult, CredentialLibraryMutationResult, CredentialLibraryProfile, CredentialLibrarySnapshot, CredentialOtherMaterial, CredentialProject, CredentialRecordSavePayload } from '../../features/credential-library/types';
 import type { ExportFormatConfig, ExportTemplateRecord } from './exportFormat';
 import type { TechnicalPlanOutlineData as OutlineData } from './outline';
+import type { NoticeCachedMedia, NoticeMediaCacheRequest } from './notice';
+import type { DualLayerPdfEnvironment, DualLayerPdfOutputs, DualLayerPdfState } from '../../features/dual-layer-pdf/types';
 
 /** 配置保存只更新提交字段，文本服务商档案也支持局部更新。 */
 export type ClientConfigPatch = Partial<Omit<ClientConfig, 'text_model_profiles'>> & {
@@ -605,6 +607,28 @@ export interface DeveloperLayoutFigureResult {
   elapsedMs: number;
 }
 
+/** 按需下载的功能组件的安装进度。 */
+export interface DependencyProgress {
+  id: string;
+  phase: 'downloading' | 'extracting' | 'done' | 'error';
+  percent: number;
+  message?: string;
+}
+
+/** 按需下载的功能组件（如文字识别运行库和模型）的状态。 */
+export interface DependencyStatus {
+  id: string;
+  installed: boolean;
+  installedVersion: string;
+  /** 线上登记的安装包；读取失败或没有适用于当前系统的安装包时为 null。 */
+  available: { name: string; description: string; version: string; size: number; platform: string } | null;
+  hasUpdate: boolean;
+  installing: boolean;
+  progress: DependencyProgress | null;
+  /** 线上信息读取失败的原因。 */
+  message: string;
+}
+
 export interface YibiaoBridge {
   appName: string;
   platform: string;
@@ -615,6 +639,11 @@ export interface YibiaoBridge {
   relaunchWithGpuHardwareAccelerationDisabled: () => Promise<{ success: boolean }>;
   requiredOnlineServices: {
     getStatus: () => Promise<RequiredOnlineServicesStatus>;
+  };
+  notice: {
+    syncCurrent: (request: { projectName: string; noticeId: string | null }) => Promise<void>;
+    prepareMedia: (request: NoticeMediaCacheRequest) => Promise<NoticeCachedMedia>;
+    releaseMedia: (leaseId: string) => Promise<void>;
   };
   donation: {
     getConfig: () => Promise<DonationPaymentConfig>;
@@ -659,23 +688,20 @@ export interface YibiaoBridge {
     activateOfflineCode: (code: string) => Promise<LicenseOfflineActivationResult>;
   };
   officialAccount: {
-    redeemCode: (input: { code: string }) => Promise<{ pointValue: string }>;
-    createInvoiceApplication: (input: OfficialInvoiceApplicationInput) => Promise<OfficialInvoice>;
-    getInvoiceApplication: (orderNo: string) => Promise<OfficialInvoice | null>;
-    getRefunds: (orderNo: string) => Promise<OfficialRefund[]>;
-    createRefund: (orderNo: string) => Promise<OfficialRefund>;
+    redeemCode: (input: { code: string }) => Promise<{ redeemedPoint: string }>;
+    getInvoiceApplication: (orderNo: string) => Promise<OfficialInvoiceApplication | null>;
+    createInvoiceApplication: (input: OfficialInvoiceApplicationInput) => Promise<void>;
     getInvoiceInfo: () => Promise<OfficialInvoiceInfo>;
     saveInvoiceInfo: (input: OfficialInvoiceInfo) => Promise<void>;
     getState: () => Promise<OfficialAccountState>;
     refreshBalance: () => Promise<OfficialAccountState>;
     getRechargeOptions: () => Promise<OfficialRechargeOption[]>;
-    createRechargeOrder: (input: { productId: string } | { amountYuan: string }) => Promise<OfficialRechargeOrder>;
-    getRechargeOrders: (query: OfficialPageQuery) => Promise<OfficialPage<OfficialRechargeOrder>>;
-    getTransactions: (query: OfficialPageQuery) => Promise<OfficialTransactionsPage>;
+    createRechargeOrder: (input: { productId: string }) => Promise<OfficialRechargeOrder>;
+    getRechargeOrders: (input: OfficialPageQuery) => Promise<OfficialPage<OfficialRechargeOrder>>;
+    getTransactions: (input: OfficialPageQuery) => Promise<OfficialPage<OfficialConsumeRecord>>;
     getRechargeOrder: (orderNo: string) => Promise<OfficialRechargeOrder>;
-    refreshRechargeOrder: (orderNo: string) => Promise<OfficialRechargeOrder>;
     closeRechargeOrder: (orderNo: string) => Promise<OfficialRechargeOrder>;
-    onRechargeOrderChanged: (callback: (order: OfficialRechargeOrder) => void) => () => void;
+    onRechargeOrderChanged: (callback: (order: OfficialRechargeOrder, created: boolean) => void) => () => void;
     onStateChanged: (callback: (state: OfficialAccountState) => void) => () => void;
     sendEmailCode: (input: { email: string; purpose: OfficialEmailPurpose }) => Promise<boolean>;
     loginWithEmail: (input: OfficialEmailCredentials) => Promise<OfficialAccountState>;
@@ -747,7 +773,7 @@ export interface YibiaoBridge {
     deleteFolder: (folderId: string) => Promise<KnowledgeBaseMutationResult>;
     deleteDocument: (documentId: string) => Promise<KnowledgeBaseMutationResult>;
     moveDocument: (documentId: string, targetFolderId: string, targetDocumentId?: string | null, position?: 'before' | 'after') => Promise<KnowledgeBaseIndexMutationResult>;
-    uploadDocuments: (folderId: string) => Promise<KnowledgeBaseUploadResult>;
+    uploadDocuments: (folderId: string, filePaths?: string[]) => Promise<KnowledgeBaseUploadResult>;
     retryDocument: (documentId: string) => Promise<KnowledgeBaseRetryDocumentResult>;
     startMatching: (documentId: string, batchSize?: number) => Promise<KnowledgeBaseStartMatchingResult>;
     readMarkdown: (documentId: string) => Promise<string>;
@@ -797,6 +823,7 @@ export interface YibiaoBridge {
     readTenderMarkdown: () => Promise<string>;
     readContentWord: (sectionId: string) => Promise<Uint8Array | null>;
     previewContentWord: (sectionId: string) => Promise<Uint8Array | null>;
+    previewBusinessChapterWord: (nodeId: string) => Promise<Uint8Array | null>;
     readTenderSourceMarkdown: (sourceId: string) => Promise<string>;
     updateStep: (step: TechnicalPlanStep) => Promise<void>;
     saveBidAnalysisConfig: (payload: { mode: BidAnalysisMode; selectedTaskIds: string[]; bidSectionMode?: BidSectionMode }) => Promise<void>;
@@ -804,10 +831,12 @@ export interface YibiaoBridge {
     saveOutline: (payload: SaveOutlineRequest) => Promise<Partial<TechnicalPlanState>>;
     saveGlobalFacts: (globalFacts: GlobalFactGroupState[]) => Promise<Partial<TechnicalPlanState>>;
     saveContentGenerationOptions: (options: ContentGenerationOptions) => Promise<Partial<TechnicalPlanState>>;
-    saveChapterContent: (payload: { nodeId: string; content: string }) => Promise<Partial<TechnicalPlanState>>;
     resetContentGeneration: () => Promise<TechnicalPlanState>;
     clear: () => Promise<{ success: boolean; message?: string }>;
+    inspectBidTemplate: () => Promise<BidTemplateInspection>;
     openBidTemplate: () => Promise<{ success: boolean; message?: string }>;
+    getBusinessFillReview: () => Promise<BusinessFillReview>;
+    saveBusinessFillReview: (payload: BusinessFillReviewSubmission) => Promise<Partial<TechnicalPlanState>>;
   };
   feasibilityReport: {
     loadState: () => Promise<FeasibilityReportState>;
@@ -878,6 +907,10 @@ export interface YibiaoBridge {
     startBidAnalysis: (payload: unknown) => Promise<unknown>;
     startOutlineGeneration: (payload: unknown) => Promise<unknown>;
     suppressOutlineSelectionAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
+    confirmBusinessFillReview: (payload: { taskId: string } & BusinessFillReviewSubmission) => Promise<{ success: boolean }>;
+    suppressBusinessFillReviewAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
+    startBidTemplateExtraction: () => Promise<unknown>;
+    startRulePageCompile: () => Promise<unknown>;
     startGlobalFactsGeneration: (payload: unknown) => Promise<unknown>;
     startContentGeneration: (payload: unknown) => Promise<unknown>;
     pauseContentGeneration: () => Promise<unknown>;
@@ -921,6 +954,28 @@ export interface YibiaoBridge {
     refreshMarket: () => Promise<void>;
     clearUpdateFailedState: (pluginId: string) => Promise<boolean>;
     notifyEvent: (pluginId: string, event: string, payload?: unknown) => Promise<void>;
+  };
+  dependencies: {
+    getStatus: (dependencyId: string) => Promise<DependencyStatus>;
+    install: (dependencyId: string) => Promise<DependencyStatus>;
+    uninstall: (dependencyId: string) => Promise<DependencyStatus>;
+    onProgress: (callback: (progress: DependencyProgress) => void) => () => void;
+  };
+  dualLayerPdf: {
+    getState: () => Promise<DualLayerPdfState>;
+    getEnvironment: () => Promise<DualLayerPdfEnvironment>;
+    selectFiles: () => Promise<DualLayerPdfState>;
+    addFiles: (filePaths: string[]) => Promise<DualLayerPdfState>;
+    removeItem: (itemId: string) => Promise<DualLayerPdfState>;
+    retryItem: (itemId: string) => Promise<DualLayerPdfState>;
+    selectOutputDir: () => Promise<DualLayerPdfState>;
+    resetOutputDir: () => Promise<DualLayerPdfState>;
+    setOutputs: (outputs: DualLayerPdfOutputs) => Promise<DualLayerPdfState>;
+    start: () => Promise<DualLayerPdfState>;
+    cancel: () => Promise<DualLayerPdfState>;
+    clear: () => Promise<DualLayerPdfState>;
+    showInFolder: (filePath: string) => Promise<void>;
+    onEvent: (callback: (state: DualLayerPdfState) => void) => () => void;
   };
 }
 

@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import type { OfficialAccountState } from '../../../shared/types/officialAccount';
 import { AppDialog, InlineSpinner, useToast } from '../../../shared/ui';
 
-// 邮箱登录后为当前账户兑换点数。
+// 邮箱账户兑换点数；同一用户重复提交同一兑换码时服务端返回首次成功记录。
 export default function OfficialRedeemAction({ account }: { account: OfficialAccountState }) {
   const [open, setOpen] = useState(false);
   const [code, setCode] = useState('');
@@ -46,7 +46,7 @@ export default function OfficialRedeemAction({ account }: { account: OfficialAcc
       const result = await window.yibiao.officialAccount.redeemCode({ code: normalized });
       setCode('');
       close();
-      showToast(`兑换成功，获得 ${result.pointValue} 点`, 'success');
+      showToast(`兑换成功，获得 ${result.redeemedPoint} 点`, 'success');
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : '兑换失败，请重试';
       setError(message);

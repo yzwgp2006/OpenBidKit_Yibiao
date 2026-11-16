@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OfficialRechargeOption, OfficialRechargeOrder } from '../../../shared/types/officialAccount';
 import { AppDialog, InlineSpinner, useToast } from '../../../shared/ui';
+import { formatFenAsYuan } from './officialDisplay';
 
 // 新充值查询商品，继续支付复用同一扫码面板；关闭后忽略迟到结果。
 export default function OfficialRechargeDialog({ onClose, onViewOrders, initialOrder }: {
@@ -48,12 +49,12 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
     if (!order) return;
     let lastStatus = order.status;
     return window.yibiao.officialAccount.onRechargeOrderChanged((next) => {
-      if (next.id !== order.id) return;
+      if (next.orderNo !== order.orderNo) return;
       setOrder(next);
       if (next.status === 'PAID' && lastStatus !== 'PAID') showToast('充值成功', 'success');
       lastStatus = next.status;
     });
-  }, [order?.id, showToast]);
+  }, [order?.orderNo, showToast]);
 
   // 显式点击才创建一份订单；同步锁阻止连续点击重复下单。
   const createOrder = async () => {
@@ -81,7 +82,7 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
     if (!order || checkingPayment) return;
     setCheckingPayment(true);
     try {
-      const latest = await window.yibiao.officialAccount.refreshRechargeOrder(order.orderNo);
+      const latest = await window.yibiao.officialAccount.getRechargeOrder(order.orderNo);
       if (mounted.current && latest.status === 'WAITING') showToast('暂未查询到付款结果，请稍后再试', 'info');
     } catch (error) {
       if (mounted.current) showToast(error instanceof Error ? error.message : '查询订单状态失败', 'error');
@@ -123,7 +124,7 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
           {order && order.status !== 'WAITING' && <button type="button" className={isSuccess ? 'secondary-action' : 'primary-action donation-submit'} onClick={resetProducts}>继续充值</button>}
           {!order && status === 'ready' && selected && (
             <button type="button" className="primary-action donation-submit" disabled={submitting} onClick={() => { void createOrder(); }}>
-              {submitting ? '正在生成二维码…' : `微信支付 ¥${selected.amountYuan}`}
+              {submitting ? '正在生成二维码…' : `微信支付 ¥${formatFenAsYuan(selected.payAmountFen)}`}
             </button>
           )}
         </>
@@ -145,8 +146,8 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
                 <p><strong>+{order.rechargePoint}</strong><span>e点</span></p>
               </div>
               <div className="official-recharge-success-receipt">
-                <span>{order.productNameSnapshot || '自定义充值'}</span>
-                <span>实付 <strong>¥{order.amountYuan}</strong></span>
+                <span>{order.productName}</span>
+                <span>实付 <strong>¥{formatFenAsYuan(order.payAmountFen)}</strong></span>
               </div>
             </div>
           ) : order.status === 'WAITING' && qrCode ? (
@@ -154,8 +155,8 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
               <div className="donation-qr-wrap"><img src={qrCode} alt="微信充值支付二维码" /></div>
               <div className="donation-payment-copy">
                 <span>微信扫码支付</span>
-                <strong>¥{order.amountYuan}</strong>
-                <p>{order.productNameSnapshot || '自定义充值'} · {order.rechargePoint} e点</p>
+                <strong>¥{formatFenAsYuan(order.payAmountFen)}</strong>
+                <p>{order.productName} · {order.rechargePoint} e点</p>
                 <p role="status">正在等待支付结果…</p>
                 <small>订单号：{order.orderNo}</small>
               </div>
@@ -163,8 +164,8 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
           ) : (
             <div className="donation-expired-panel" role="status">
               <strong>{order.status === 'CLOSED' ? '订单已关闭' : '未获取到支付二维码'}</strong>
-              <p>{order.productNameSnapshot || '自定义充值'} · ¥{order.amountYuan} · {order.rechargePoint} e点</p>
-              {order.status === 'WAITING' && <><p>请先核对订单状态，可在订单详情中关闭未支付订单。</p><button type="button" className="inline-action" onClick={onViewOrders}>查看订单</button></>}
+              <p>{order.productName} · ¥{formatFenAsYuan(order.payAmountFen)} · {order.rechargePoint} e点</p>
+              {order.status === 'WAITING' && <button type="button" className="inline-action" onClick={onViewOrders}>查看订单</button>}
             </div>
           )
         ) : status !== 'ready' || options.length === 0 ? (
@@ -179,7 +180,7 @@ export default function OfficialRechargeDialog({ onClose, onViewOrders, initialO
               <label className={`official-recharge-product${selectedId === option.id ? ' is-selected' : ''}`} key={option.id}>
                 <input type="radio" name="official-recharge-option" value={option.id} checked={selectedId === option.id} onChange={() => setSelectedId(option.id)} />
                 <span className="official-recharge-name">{option.name}</span>
-                <span className="official-recharge-price">¥ <strong>{option.amountYuan}</strong></span>
+                <span className="official-recharge-price">¥ <strong>{formatFenAsYuan(option.payAmountFen)}</strong></span>
                 <span className="official-recharge-points">{option.rechargePoint} e点</span>
               </label>
             ))}

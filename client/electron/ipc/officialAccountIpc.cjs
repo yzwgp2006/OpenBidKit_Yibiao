@@ -3,10 +3,8 @@ const { BrowserWindow, ipcMain } = require('electron');
 // 转发官方账户操作，并向窗口推送不含令牌的展示状态。
 function registerOfficialAccountIpc({ officialAccountService }) {
   ipcMain.handle('official-account:redeem-code', (_event, input) => officialAccountService.redeemCode(input));
-  ipcMain.handle('official-account:create-invoice-application', (_event, input) => officialAccountService.createInvoiceApplication(input));
   ipcMain.handle('official-account:get-invoice-application', (_event, orderNo) => officialAccountService.getInvoiceApplication(orderNo));
-  ipcMain.handle('official-account:get-refunds', (_event, orderNo) => officialAccountService.getRefunds(orderNo));
-  ipcMain.handle('official-account:create-refund', (_event, orderNo) => officialAccountService.createRefund(orderNo));
+  ipcMain.handle('official-account:create-invoice-application', (_event, input) => officialAccountService.createInvoiceApplication(input));
   ipcMain.handle('official-account:get-state', () => officialAccountService.getState());
   ipcMain.handle('official-account:refresh-balance', () => officialAccountService.refreshBalance());
   ipcMain.handle('official-account:send-email-code', (_event, input) => officialAccountService.sendEmailCode(input));
@@ -14,14 +12,13 @@ function registerOfficialAccountIpc({ officialAccountService }) {
   ipcMain.handle('official-account:bind-email', (_event, input) => officialAccountService.bindEmail(input));
   ipcMain.handle('official-account:get-recharge-options', () => officialAccountService.getRechargeOptions());
   ipcMain.handle('official-account:create-recharge-order', (_event, input) => officialAccountService.createRechargeOrder(input));
-  ipcMain.handle('official-account:get-recharge-orders', (_event, query) => officialAccountService.getRechargeOrders(query));
-  ipcMain.handle('official-account:get-transactions', (_event, query) => officialAccountService.getTransactions(query));
+  ipcMain.handle('official-account:get-recharge-orders', (_event, input) => officialAccountService.getRechargeOrders(input));
+  ipcMain.handle('official-account:get-transactions', (_event, input) => officialAccountService.getTransactions(input));
   ipcMain.handle('official-account:get-recharge-order', (_event, orderNo) => officialAccountService.getRechargeOrder(orderNo));
-  ipcMain.handle('official-account:refresh-recharge-order', (_event, orderNo) => officialAccountService.getRechargeOrder(orderNo, true));
   ipcMain.handle('official-account:close-recharge-order', (_event, orderNo) => officialAccountService.closeRechargeOrder(orderNo));
-  officialAccountService.onRechargeOrderChanged((order) => {
+  officialAccountService.onRechargeOrderChanged((order, created) => {
     BrowserWindow.getAllWindows().forEach((window) => {
-      if (!window.webContents.isDestroyed()) window.webContents.send('official-account:order', order);
+      if (!window.webContents.isDestroyed()) window.webContents.send('official-account:order', order, created);
     });
   });
   officialAccountService.onChanged((state) => {
