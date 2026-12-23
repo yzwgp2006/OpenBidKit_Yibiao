@@ -5,8 +5,11 @@ export type SettingsTab = 'general' | 'text-model' | 'image-model' | 'components
 /** 应用级跳转传给设置页的一次性请求，设置页消费后由应用清除。 */
 export interface SettingsPageRequest {
   tab: SettingsTab;
-  openRecharge: boolean;
+  focusTextProvider?: boolean;
+  showOfficialOrders?: boolean;
 }
+
+export type TextModelSetupReason = 'startup' | 'balance-insufficient';
 
 export interface SettingsPageState {
   textModel: Omit<TextModelConfig, 'context_length_limit' | 'output_token_limit' | 'concurrency_limit'> & {
@@ -21,9 +24,8 @@ export interface SettingsPageState {
     concurrency_limit: number | '';
   };
   imageModelProfiles: ImageModelProfiles;
-  components: Omit<ComponentsConfig, 'mermaid_concurrency_limit' | 'html_concurrency_limit'> & {
-    mermaid_concurrency_limit: number | '';
-    html_concurrency_limit: number | '';
+  components: Omit<ComponentsConfig, 'coding_image_concurrency_limit'> & {
+    coding_image_concurrency_limit: number | '';
   };
   general: {
     developer_mode: boolean;

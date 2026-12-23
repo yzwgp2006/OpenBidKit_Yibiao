@@ -13,7 +13,16 @@ const { AGENT_REPORTED_FAILURE_CODE } = require('./piTaskFailureTool.cjs');
 const { createWorkspaceBaseline } = require('./piWorkspaceBaseline.cjs');
 const { createSubmissionPolicy, buildSubmissionRepairPrompt } = require('./piSubmissionPolicy.cjs');
 const { createStageLoopGuard } = require('./piStageLoopGuard.cjs');
-const { AGENT_STALLED_LOOP_CODE, extractSessionRecord, resolveStall, runDiagnosisTask } = require('./piStallDiagnosis.cjs');
+const {
+  AGENT_STALLED_LOOP_CODE,
+  STALL_DIAGNOSIS_LIMIT,
+  buildGuidancePrompt,
+  diagnoseFailure,
+  extractSessionRecord,
+  resolveStall,
+  runDiagnosisTask,
+  shouldSkipDiagnosis,
+} = require('./piStallDiagnosis.cjs');
 const { ensureDiagnosisSource } = require('../diagnosisSourceService.cjs');
 const {
   createPersistentAgentTask,
@@ -759,6 +768,8 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           phase: payload.initial_stage || 'initial',
           agent_connection: 'running',
           session_file: '',
+        }, {
+          preserveWorkspace: persistentConfig.preserve_workspace === true,
         });
       if (!persistentTask) throw new Error('持久 Agent 任务不存在，请重新执行当前业务任务');
       if (persistentTask.state.run_id !== taskId) throw new Error('持久 Agent 任务与当前业务任务不匹配，请重新执行当前业务任务');
@@ -815,7 +826,6 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
     let unsubscribe = null;
     let unsubscribeTurnLimit = null;
     let archivedWorkspace = '';
-    let retainTransientWorkspace = false;
     const diffEntries = [];
     const cleanupAbort = bindAbort(payload.signal, activeController, () => session);
     const watchdog = startWatchdog(activeController, timeoutMs, taskToken);
@@ -823,6 +833,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
     // 受保护文件原件放在工作区外；持久任务随任务目录保存，普通任务每次重新登记。
     const baselineDir = persistentTask ? path.join(persistentTask.paths.taskRoot, 'baseline') : path.join(transientTaskDir, 'baseline');
     let baseline = null;
+    let pendingRepairBackups = null;
     // Agent 结果文件不登记保护，其余由 Runtime 写入的输入文件被改动后在提交校验前还原。
     const agentOutputFiles = [outputFile, ...(payload.prepare_output_files || []), ...Object.keys(payload.json_validation_schemas || {})];
     const writeInputFiles = async (files = [], outputFiles = []) => {
@@ -838,6 +849,48 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       await writeInputFiles(payload.files || []);
       await prepareOutputFilesAsync(workspaceDir, payload.prepare_output_files);
       await ensureStarted();
+      // 诊断自身不递归；声明由父步骤接管诊断的并行子会话不自行修改共享文件。
+      const isDiagnosis = payload.is_diagnosis === true;
+      const delegateDiagnosisToParent = payload.delegate_diagnosis_to_parent === true;
+      let stagePrompt = prompt;
+      let stallDiagnoses = [];
+      let stageStartEntryId = null;
+      const resolveEditableFiles = async (error) => {
+        if (typeof payload.diagnosis_editable_files === 'function') return await payload.diagnosis_editable_files(error);
+        return Array.isArray(payload.diagnosis_editable_files) ? payload.diagnosis_editable_files : [];
+      };
+      const resolveReadOnlyPaths = async (error) => {
+        if (typeof payload.diagnosis_readonly_paths === 'function') return await payload.diagnosis_readonly_paths(error);
+        return Array.isArray(payload.diagnosis_readonly_paths) ? payload.diagnosis_readonly_paths : [];
+      };
+      const runAgentDiagnosis = async ({ mode, error, toolCall = null, allowRetry = false }) => {
+        const editableFiles = allowRetry ? await resolveEditableFiles(error) : [];
+        const readOnlyPaths = await resolveReadOnlyPaths(error);
+        const notify = message => touchActivity({ task_token: taskToken, stage: 'stall_diagnosis', message, source: 'pi.stall-diagnosis', visible: true, activity: true });
+        return diagnoseFailure({
+          mode,
+          title,
+          stage: activeTask.workflow_stage,
+          prompt: stagePrompt,
+          error,
+          toolCall,
+          record: extractSessionRecord(session?.sessionManager, stageStartEntryId, { stage: activeTask.workflow_stage, sessionFile: session?.sessionFile || '' }),
+          workspaceDir,
+          sessionFile: session?.sessionFile || '',
+          stateFile: persistentTask?.paths.stateFile || '',
+          readOnlyPaths,
+          editableFiles,
+          allowGuide: true,
+          allowRetry: allowRetry && editableFiles.length > 0,
+          diagnoses: stallDiagnoses,
+          maxAttempts: STALL_DIAGNOSIS_LIMIT,
+          runChildTask,
+          sourceDir: await ensureDiagnosisSource(app),
+          signal: activeController.signal,
+          notify,
+          onActivity: event => touchActivity({ task_token: taskToken, stage: 'stall_diagnosis', source: `pi.stall-diagnosis.${event?.source || 'activity'}`, visible: false, activity: true }),
+        });
+      };
       const created = await createPiSession({
         workspaceDir,
         sessionsDir: persistentTask?.paths.sessionsDir || (sharedWorkspace ? path.join(transientTaskDir, 'sessions') : undefined),
@@ -854,9 +907,10 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         requestTerminationDecision: payload.failure_handled_by_parent === true
           ? null
           : (request, signal) => waitForUserQuestion(request, signal, taskToken, { recordAnswer: false }),
-        reportTaskFailure: (reason) => {
+        reportTaskFailure: (reason, options = {}) => {
           const error = new Error(String(reason || '').trim() || 'Agent 无法继续当前任务');
           error.code = AGENT_REPORTED_FAILURE_CODE;
+          if (options?.userConfirmedTermination === true) error.userConfirmedTermination = true;
           if (!activeController.signal.aborted) activeController.abort(error);
         },
         openXmlTool: payload.open_xml_tool,
@@ -867,6 +921,52 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         beforeToolCall: payload.before_tool_call,
         workspaceInstructions: payload.workspace_instructions,
         baseline,
+        onBusinessToolFailure: isDiagnosis ? null : async ({ toolName, params, error, consecutiveFailures, sameErrorFailures, recentErrors, environmentError, retryTool }) => {
+          if (environmentError) {
+            if (!activeController.signal.aborted) activeController.abort(error);
+            return null;
+          }
+          if (delegateDiagnosisToParent) {
+            error.diagnosisContext = {
+              toolName,
+              params,
+              consecutiveFailures,
+              sameErrorFailures,
+              recentErrors,
+              workspaceDir,
+              sessionFile: session?.sessionFile || '',
+              record: extractSessionRecord(session?.sessionManager, stageStartEntryId, { stage: activeTask.workflow_stage, sessionFile: session?.sessionFile || '' }),
+            };
+            if (!activeController.signal.aborted) activeController.abort(error);
+            return null;
+          }
+          const outcome = await runAgentDiagnosis({
+            mode: 'tool_failure',
+            error,
+            toolCall: { name: toolName, params, consecutiveFailures, sameErrorFailures, recentErrors },
+            allowRetry: true,
+          });
+          if (outcome.skipped) return null;
+          if (outcome.action === 'retry') {
+            try {
+              const result = await retryTool();
+              outcome.backups.cleanup();
+              return { action: 'retry_result', result };
+            } catch (retryError) {
+              outcome.backups.restore();
+              if (stallDiagnoses.length > 0) stallDiagnoses[stallDiagnoses.length - 1].retryError = retryError?.message || String(retryError);
+              if (outcome.diagnosis?.guidance) {
+                return { action: 'guide', guidance: `${outcome.diagnosis.guidance}（重调仍失败：${retryError?.message || String(retryError)}）` };
+              }
+              throw retryError;
+            }
+          }
+          if (outcome.action === 'guide') {
+            return { action: 'guide', guidance: outcome.diagnosis.guidance };
+          }
+          if (!activeController.signal.aborted) activeController.abort(outcome.error || error);
+          throw outcome.error || error;
+        },
       });
       session = created.session;
       sessionSnapshot = created.snapshot;
@@ -912,13 +1012,13 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       let validationResult = null;
       let retryCount = 0;
       let stageIndex = Number(payload.initial_stage_index || persistentTask?.state.stage_index || 0);
-      let stagePrompt = prompt;
+      stagePrompt = prompt;
       let submission = createSubmissionPolicy();
       // 空转判定与诊断次数只在本次运行内有效：用户继续任务时重新计数；换阶段时诊断次数归零。
       const stageLoop = createStageLoopGuard();
-      let stallDiagnoses = [];
+      stallDiagnoses = [];
       // 本阶段会话记录的起点，诊断时从这里摘录原 Agent 的执行记录。
-      let stageStartEntryId = session.sessionManager?.getLeafId?.() || null;
+      stageStartEntryId = session.sessionManager?.getLeafId?.() || null;
       const acceptedSubmissionIssues = [];
 
       const createWorkflowMeta = () => ({
@@ -1116,7 +1216,27 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
             ({ candidate, report, restored } = await checkSubmission(submission.attempts + 1));
           } catch (error) {
             if (activeController.signal.aborted) throw activeController.signal.reason || error;
-            if (executionRetries >= maxRetries) throw error;
+            if (executionRetries >= maxRetries) {
+              if (pendingRepairBackups) {
+                pendingRepairBackups.restore();
+                pendingRepairBackups = null;
+                if (stallDiagnoses.length > 0) stallDiagnoses[stallDiagnoses.length - 1].retryError = error?.message || String(error);
+              }
+              if (!isDiagnosis && !delegateDiagnosisToParent && !shouldSkipDiagnosis(error, activeController.signal)) {
+                const outcome = await runAgentDiagnosis({ mode: 'agent_failure', error, allowRetry: true });
+                if (!outcome.skipped) {
+                  if (outcome.action === 'retry' || outcome.action === 'guide') {
+                    if (outcome.action === 'retry') pendingRepairBackups = outcome.backups;
+                    executionRetries = 0;
+                    const nextPrompt = buildGuidancePrompt(outcome.diagnosis, stagePrompt, { mode: 'agent_failure' });
+                    recordRetry(outcome.diagnosis.cause, '', nextPrompt);
+                    continue;
+                  }
+                  throw outcome.error || error;
+                }
+              }
+              throw error;
+            }
             executionRetries += 1;
             const retryPrompt = typeof payload.buildRetryPrompt === 'function'
               ? await payload.buildRetryPrompt({ kind: 'execution', error }, {
@@ -1135,13 +1255,35 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
           // 预期产物问题由报告决定；停止决策在执行 catch 之外，不消耗执行重试预算。
           const decision = submission.inspect(report);
           if (decision.action === 'stop') {
+            if (pendingRepairBackups) {
+              pendingRepairBackups.restore();
+              pendingRepairBackups = null;
+            }
             const blocking = report.issues.filter(issue => issue.severity === 'blocking');
             const error = new Error(`已按最低完成目标再修复一轮，仍存在阻塞流程的问题，任务已停止：\n${blocking.map(issue => issue.message).join('\n')}`);
             error.agentValidationFailed = true;
             error.issues = report.issues;
+            if (stallDiagnoses.length > 0) stallDiagnoses[stallDiagnoses.length - 1].retryError = error.message;
+            if (!isDiagnosis && !delegateDiagnosisToParent) {
+              const outcome = await runAgentDiagnosis({ mode: 'agent_failure', error, allowRetry: true });
+              if (!outcome.skipped) {
+                if (outcome.action === 'retry' || outcome.action === 'guide') {
+                  if (outcome.action === 'retry') pendingRepairBackups = outcome.backups;
+                  submission = createSubmissionPolicy();
+                  const nextPrompt = buildGuidancePrompt(outcome.diagnosis, stagePrompt, { mode: 'agent_failure' });
+                  recordRetry(outcome.diagnosis.cause, candidate.output_content, nextPrompt);
+                  continue;
+                }
+                throw outcome.error || error;
+              }
+            }
             throw error;
           }
           if (decision.action === 'accept') {
+            if (pendingRepairBackups) {
+              pendingRepairBackups.cleanup();
+              pendingRepairBackups = null;
+            }
             validationResult = report.value;
             acceptedIssues = report.issues;
             if (acceptedIssues.length) {
@@ -1328,6 +1470,17 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       if (activeController.signal.aborted && activeController.signal.reason instanceof Error) {
         error = activeController.signal.reason;
       }
+      if (pendingRepairBackups) {
+        const backups = pendingRepairBackups;
+        pendingRepairBackups = null;
+        try {
+          backups.restore();
+        } catch (restoreError) {
+          const mergedError = new Error(`${error?.message || String(error)}；${restoreError.message}`, { cause: error });
+          mergedError.backupDir = restoreError.backupDir;
+          error = mergedError;
+        }
+      }
       let output = { path: '', content: '' };
       try { output = await readOutputAsync(workspaceDir, outputFile); } catch {}
       if (persistentTask) {
@@ -1342,7 +1495,6 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
         });
       } else {
         archivedWorkspace = workspaceDir;
-        retainTransientWorkspace = true;
       }
       if (error && typeof error === 'object') {
         error.agentRuntimeId = runtimeId;
@@ -1388,7 +1540,7 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
       clearInterval(watchdog);
       activeTask = null;
       activeController = null;
-      if (!persistentTask && !retainTransientWorkspace) {
+      if (!persistentTask) {
         try { await deleteTaskArchive(taskId); } catch {}
       }
       if (phase !== 'closing' && phase !== 'stopped') {
@@ -1418,7 +1570,8 @@ function createPiRuntimeService({ app, configStore, aiService, isMonitorActive, 
 2. 使用 bash 工具执行 node -e "console.log('YIBIAO_PI_NODE_OK')"。
 3. 使用 write 工具将 JSON 写入 ${SELF_CHECK_OUTPUT_FILE}，格式为 {"message":"YIBIAO_PI_AGENT_SELF_CHECK_OK","input":"YIBIAO_PI_AGENT_SELF_CHECK_INPUT","node":"YIBIAO_PI_NODE_OK"}。
 4. 使用 json-validation 工具校验 ${SELF_CHECK_OUTPUT_FILE}。程序已预置 Schema，只传 file_path，不要传入 schema。
-5. 不要访问当前工作区以外的文件。`,
+5. 不要访问当前工作区以外的文件。
+完成上述步骤后结束本任务。`,
         json_validation_schemas: { [SELF_CHECK_OUTPUT_FILE]: SELF_CHECK_OUTPUT_SCHEMA },
         timeout_ms: 5 * 60 * 1000,
         max_retries: 0,

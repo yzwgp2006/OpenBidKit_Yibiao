@@ -33,6 +33,7 @@ function enqueueFileOperation(filePath, operation) {
         fileOperationTails.delete(target.queueKey);
       }
     });
+    return current;
   } catch {
     // 诊断日志不能影响主流程。
   }
@@ -54,6 +55,57 @@ function enqueueJsonLine(filePath, entry) {
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
     await fs.appendFile(targetPath, content, 'utf-8');
   });
+}
+
+// 单次打开文件句柄连续批量追加 JSONL，关闭时统一释放句柄以减少杀毒软件重复扫描。
+function createJsonLineWriter(filePath) {
+  const pending = [];
+  let closed = false;
+  let stopped = false;
+  let notify = null;
+
+  const wake = () => {
+    const resolve = notify;
+    notify = null;
+    resolve?.();
+  };
+
+  const op = enqueueFileOperation(filePath, async (targetPath) => {
+    await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const handle = await fs.open(targetPath, 'a');
+    try {
+      while (!closed || pending.length > 0) {
+        if (pending.length > 0) {
+          await handle.write(pending.splice(0).join(''), null, 'utf-8');
+        } else {
+          await new Promise((resolve) => {
+            notify = resolve;
+          });
+        }
+      }
+    } finally {
+      stopped = true;
+      pending.length = 0;
+      await handle.close();
+    }
+  });
+  void op?.finally(() => {
+    stopped = true;
+    pending.length = 0;
+  });
+
+  return {
+    write(entry) {
+      if (closed || stopped) return;
+      pending.push(`${serializeJson(entry)}\n`);
+      wake();
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      wake();
+    },
+  };
 }
 
 // 异步覆盖 JSON 文件，可在终态写入失败时尽力清理旧文件。
@@ -82,13 +134,38 @@ function enqueueJsonReplace(filePath, payload, options = {}) {
   }
 }
 
-// 在已有写入完成后异步删除日志文件。
-function enqueueLogRemoval(filePath) {
-  enqueueFileOperation(filePath, (targetPath) => fs.rm(targetPath, { force: true }));
+// 根据同一条记录的 UTC 时间计算分日文件名。
+function getDailyLogPath(baseFilePath, at) {
+  const ext = path.extname(baseFilePath);
+  return `${baseFilePath.slice(0, -ext.length)}.${at.slice(0, 10)}${ext}`;
+}
+
+// 按天追加仍走普通日志的文件队列。
+function enqueueDailyJsonLine(baseFilePath, at, entry) {
+  enqueueJsonLine(getDailyLogPath(baseFilePath, at), entry);
+}
+
+// 在已有写入后删除日志；定时清理只删扫描后未更新的文件。
+async function enqueueLogRemoval(filePath, snapshot) {
+  return (await enqueueFileOperation(filePath, async (targetPath) => {
+    if (snapshot) {
+      const stats = await fs.lstat(targetPath).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (!stats) return true;
+      if (!stats.isFile() || stats.mtimeMs !== snapshot.mtimeMs || stats.size !== snapshot.size) return false;
+    }
+    await fs.rm(targetPath, { force: true });
+    return true;
+  })) === true;
 }
 
 module.exports = {
+  createJsonLineWriter,
+  enqueueDailyJsonLine,
   enqueueJsonLine,
   enqueueJsonReplace,
   enqueueLogRemoval,
+  getDailyLogPath,
 };

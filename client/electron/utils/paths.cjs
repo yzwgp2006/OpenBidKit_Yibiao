@@ -52,6 +52,11 @@ function getTechnicalPlanDir(app) {
   return path.join(getWorkspaceDir(app), 'technical-plan');
 }
 
+/** 正文生成阶段唯一共享正式产物根目录（正式受限 HTML、配图、原图与专项数据 JSON）。 */
+function getTechnicalPlanContentBodyDir(app) {
+  return path.join(getTechnicalPlanDir(app), 'content-body');
+}
+
 function getFeasibilityReportDir(app) {
   return path.join(getWorkspaceDir(app), 'feasibility-report');
 }
@@ -154,17 +159,24 @@ function getCredentialLibraryDir(app) {
   return path.join(getWorkspaceDir(app), 'credential-library');
 }
 
+// 本地日志写入和保留策略共用的根目录。
+function getLogsDir(app) {
+  return path.join(getUserDataPath(app), 'logs');
+}
+
+// AI 请求摘要目录。
 function getAiLogsDir(app) {
-  return path.join(getUserDataPath(app), 'logs', 'ai');
+  return getDeveloperLogsDir(app, 'ai');
 }
 
 // 完整接口日志与现有 AI 摘要日志分目录保存。
 function getAiRawLogsDir(app) {
-  return path.join(getUserDataPath(app), 'logs', 'ai-raw');
+  return getDeveloperLogsDir(app, 'ai-raw');
 }
 
+// 模块日志目录。
 function getDeveloperLogsDir(app, moduleName) {
-  return path.join(getUserDataPath(app), 'logs', String(moduleName || 'app'));
+  return path.join(getLogsDir(app), String(moduleName || 'app'));
 }
 
 function getTechnicalPlanLogsDir(app) {
@@ -205,6 +217,12 @@ function getOpenXmlJobsDir(app) {
 /** 单个 Open XML 任务目录。 */
 function getOpenXmlJobDir(app, jobId) {
   return path.join(getOpenXmlJobsDir(app), String(jobId || ''));
+}
+
+/** 定位当前架构随包分发的 PDF 转 Word 工具。 */
+function getBundledMutoolPath(app) {
+  const root = app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', '..', 'vendor');
+  return path.join(root, 'mutool', getPlatformArchKey(), process.platform === 'win32' ? 'mutool.exe' : 'mutool');
 }
 
 /** 开发时编译用的助手工程路径。 */
@@ -249,7 +267,13 @@ function getDiagnosisSourceDir(app) {
   return path.join(__dirname, '..', '..', '..');
 }
 
+/** 导出失败后才建立现场目录，与当前投标项目一起清理。 */
+function getTechnicalPlanExportFailureDir(app, failureId = '') {
+  return path.join(getTechnicalPlanDir(app), 'export-failures', failureId);
+}
+
 module.exports = {
+  getTechnicalPlanExportFailureDir,
   getAgentRuntimeDir,
   getAiLogsDir,
   getAiRawLogsDir,
@@ -259,6 +283,7 @@ module.exports = {
   getBlindCheckTenderDir,
   getBundledAgentToolsBinDir,
   getBundledDiagnosisSourceDir,
+  getBundledMutoolPath,
   getBundledOpenXmlHelperDir,
   getBundledOpenXmlHelperPath,
   getDependenciesDir,
@@ -276,6 +301,7 @@ module.exports = {
   getImportedImagesDir,
   getKnowledgeBaseDir,
   getLicenseFilePath,
+  getLogsDir,
   getNoticeCacheDir,
   getOfficialApiSessionFilePath,
   getOfficialRechargeQrCachePath,
@@ -285,6 +311,8 @@ module.exports = {
   getOpenXmlJobsDir,
   getRejectionCheckDir,
   getRejectionCheckDocumentMarkdownPath,
+  getContentBodyDir: getTechnicalPlanContentBodyDir,
+  getTechnicalPlanContentBodyDir,
   getTechnicalPlanDir,
   getTechnicalPlanLogsDir,
   getTechnicalPlanOriginalPlanMarkdownPath,

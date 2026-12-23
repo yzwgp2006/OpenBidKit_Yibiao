@@ -148,13 +148,17 @@ const workspaceDatabaseChannels = [
   'official-account:get-invoice-info',
   'official-account:save-invoice-info',
   'technical-plan:load-state',
+  'technical-plan:activate-adjustment',
+  'technical-plan:enable-document-adjustment',
+  'tasks:start-bid-document-adjustment',
   'technical-plan:load-generation-config',
   'technical-plan:save-generation-config',
   'technical-plan:import-tender-document',
   'technical-plan:remove-tender-document',
   'technical-plan:import-original-plan-document',
   'technical-plan:remove-original-plan-document',
-  'technical-plan:check-bid-sections',
+  'technical-plan:import-priced-boq-document',
+  'technical-plan:remove-priced-boq-document',
   'technical-plan:select-bid-section',
   'technical-plan:read-tender-markdown',
   'technical-plan:read-content-word',
@@ -163,7 +167,6 @@ const workspaceDatabaseChannels = [
   'technical-plan:read-tender-source-markdown',
   'technical-plan:update-step',
   'technical-plan:save-bid-analysis-config',
-  'technical-plan:save-outline-selection',
   'technical-plan:save-outline',
   'technical-plan:save-global-facts',
   'technical-plan:save-content-generation-options',
@@ -229,9 +232,9 @@ const workspaceDatabaseChannels = [
   'knowledge-base:read-analysis',
   'tasks:start-bid-section-extraction',
   'tasks:start-bid-analysis',
+  'tasks:cancel-pending-bid-analysis',
   'tasks:start-outline-generation',
-  'tasks:confirm-outline-selection',
-  'tasks:suppress-outline-selection-auto-confirmation',
+  'tasks:start-outline-node-classification',
   'tasks:confirm-business-fill-review',
   'tasks:suppress-business-fill-review-auto-confirmation',
   'tasks:start-bid-template-extraction',
@@ -242,6 +245,7 @@ const workspaceDatabaseChannels = [
   'tasks:start-rejection-items-extraction',
   'tasks:start-rejection-check',
   'tasks:start-duplicate-analysis',
+  'tasks:cancel-duplicate-analysis',
   'tasks:start-blind-check',
   'tasks:start-blind-check-fix',
   'tasks:start-blind-check-preset-extraction',
@@ -329,15 +333,15 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
   const taskLogStore = createTaskLogStore({ db: sqliteDatabase.db });
   const credentialLibraryService = createCredentialLibraryService({ app, db: sqliteDatabase.db });
   const knowledgeBaseStore = createKnowledgeBaseStore({ app, db: sqliteDatabase.db });
-  const knowledgeBaseService = createKnowledgeBaseService({ app, aiService, configStore, knowledgeBaseStore });
+  const knowledgeBaseService = createKnowledgeBaseService({ app, aiService, agentService, configStore, knowledgeBaseStore });
+  const templateStore = createTemplateStore({ db: sqliteDatabase.db, configStore });
+  // 技术方案初始化会写入默认模板，须先同步模板库并修正失效引用。
+  templateStore.syncSystemTemplates();
   const technicalPlanStore = createTechnicalPlanStore({ app, db: sqliteDatabase.db, fileService, agentService, taskLogStore, configStore });
   const feasibilityReportStore = createFeasibilityReportStore({ app, db: sqliteDatabase.db, fileService, taskLogStore, agentService });
   const duplicateCheckStore = createDuplicateCheckStore({ app, db: sqliteDatabase.db, taskLogStore });
   const rejectionCheckStore = createRejectionCheckStore({ app, db: sqliteDatabase.db, fileService, technicalPlanStore, taskLogStore });
   const blindCheckStore = createBlindCheckStore({ app, db: sqliteDatabase.db, taskLogStore, credentialLibraryService, fileService, technicalPlanStore });
-  const templateStore = createTemplateStore({ db: sqliteDatabase.db });
-  // 系统预设模板的真源在代码里，每次启动对齐一次，保证首启和版本升级都能拿到最新预设。
-  templateStore.syncSystemTemplates();
   const duplicateCheckService = createDuplicateCheckService({ app, configStore, workspaceStore: duplicateCheckStore });
   const checkResultExportService = createCheckResultExportService({
     app,
@@ -346,7 +350,11 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
     duplicateCheckStore,
     blindCheckStore,
   });
-  const taskService = createTaskService({ templateStore, aiService, agentService, autoConfirmationService, technicalPlanStore, rejectionCheckStore, duplicateCheckStore, blindCheckStore, feasibilityReportStore, knowledgeBaseService, duplicateCheckService, openXmlHelperService, credentialLibraryService });
+  const technicalPlanExport = createTechnicalPlanExport({ app, technicalPlanStore, templateStore, agentService, openXmlHelperService, credentialLibraryService,
+    startAdjustment: payload => taskService.startBidDocumentAdjustment(payload),
+    beginExport: () => taskService.beginTechnicalPlanExport(),
+  });
+  const taskService = createTaskService({ app, technicalPlanExport, templateStore, aiService, agentService, autoConfirmationService, technicalPlanStore, rejectionCheckStore, duplicateCheckStore, blindCheckStore, feasibilityReportStore, knowledgeBaseService, duplicateCheckService, openXmlHelperService, credentialLibraryService });
   const agentWorkspaceService = createAgentWorkspaceService({ agentService, taskService, technicalPlanStore, feasibilityReportStore });
   agentWorkspaceServiceRef = agentWorkspaceService;
   technicalPlanStore.setAgentWorkspaceChangeListener(() => agentWorkspaceService.emitWorkspacesChanged());
@@ -358,9 +366,9 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
   clearWorkspaceDatabaseIpc();
   registerCredentialLibraryIpc({ credentialLibraryService, configStore });
   registerKnowledgeBaseIpc({ knowledgeBaseService });
-  registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentService, openXmlHelperService });
+  registerTechnicalPlanIpc({ technicalPlanStore, taskService, agentService, agentWorkspaceService, openXmlHelperService });
   registerFeasibilityReportIpc({ feasibilityReportStore, taskService });
-  registerDuplicateCheckIpc({ duplicateCheckStore, checkResultExportService });
+  registerDuplicateCheckIpc({ duplicateCheckStore, taskService, checkResultExportService });
   registerRejectionCheckIpc({ rejectionCheckStore, taskService, checkResultExportService });
   registerBlindCheckIpc({ blindCheckStore, taskService, checkResultExportService });
   registerTemplateIpc({ templateStore, openXmlHelperService });
@@ -386,16 +394,14 @@ function registerWorkspaceDatabaseServices({ app, configStore, aiService, agentS
     console.error('[plugin-service] 启用插件失败:', error);
   });
   
-  return { sqliteDatabase, technicalPlanExport: createTechnicalPlanExport({ technicalPlanStore, templateStore, agentService, openXmlHelperService, credentialLibraryService,
-    startContentGeneration: payload => taskService.startContentGeneration(payload),
-  }) };
+  return { sqliteDatabase, technicalPlanExport, duplicateCheckService };
 }
 
 // 装配应用服务与 IPC；公告缓存独立于工作区数据库生命周期。
 function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerUpdateDownload, isUpdateCacheInUse, quitAndInstall, getLatestVersion, getUpdateDownloadUrl, gpuStartupState = {}, gpuTrialArg = '--yibiao-trial-hardware-acceleration', forceDisableGpuArgs = [], openDeveloperTokenStatsWindow, closeDeveloperTokenStatsWindow, openDeveloperAgentMonitorWindow, closeDeveloperAgentMonitorWindow, getRendererWindowUrl }) {
   void checkRequiredOnlineServices();
   const configStore = createConfigStore(app);
-  initLocalImageRenderService({ configStore });
+  const localImageRenderService = initLocalImageRenderService({ configStore });
   const licenseService = createLicenseService({ app, configStore });
   const noticeMediaCacheService = createNoticeMediaCacheService({ app });
   const officialAccountService = createOfficialAccountService({ app, configStore, powerMonitor });
@@ -410,9 +416,10 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
   const autoConfirmationService = createAutoConfirmationService({ configStore });
   const agentService = createAgentService({ app, configStore, aiService, licenseService, autoConfirmationService });
   const fileService = createFileService({ app, configStore });
-  const openXmlHelperService = createOpenXmlHelperService({ app, configStore });
+  const openXmlHelperService = createOpenXmlHelperService({ app });
   let technicalPlanExport;
-  const exportService = createExportService({ configStore, openXmlHelperService, getTechnicalPlanExport: () => technicalPlanExport });
+  let duplicateCheckService;
+  const exportService = createExportService({ openXmlHelperService, getTechnicalPlanExport: () => technicalPlanExport });
   const systemFontService = createSystemFontService();
   const dependencyService = createDependencyService({
     app,
@@ -437,7 +444,9 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     autoConfirmationService.close?.();
     await openXmlHelperService.close?.();
     await openXmlHelperService.closeBlindCheck?.();
+    duplicateCheckService?.close?.();
     dualLayerPdfService.close();
+    localImageRenderService.close();
   };
 
   const closeServicesBeforeExit = async () => {
@@ -557,7 +566,7 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
     databaseStatus.updateStatus({ phase: 'checking', ready: false, message: '正在检查本地数据库' });
     setTimeout(() => {
       try {
-        ({ technicalPlanExport } = registerWorkspaceDatabaseServices({ app, configStore, aiService, agentService, autoConfirmationService, fileService, openXmlHelperService, isUpdateCacheInUse, updateStatus: databaseStatus.updateStatus }));
+        ({ technicalPlanExport, duplicateCheckService } = registerWorkspaceDatabaseServices({ app, configStore, aiService, agentService, autoConfirmationService, fileService, openXmlHelperService, isUpdateCacheInUse, updateStatus: databaseStatus.updateStatus }));
         setTimeout(() => {
           void agentService.warmup?.().catch((error) => {
             console.warn('[agent] warmup failed', error?.message || String(error));
@@ -703,7 +712,10 @@ function registerIpcHandlers({ app, mainWindow, checkAndDownloadUpdate, triggerU
 
   return {
     closeServices,
-    closeHiddenWindows: () => dualLayerPdfService.close(),
+    closeHiddenWindows: () => {
+      dualLayerPdfService.close();
+      localImageRenderService.close();
+    },
   };
 }
 

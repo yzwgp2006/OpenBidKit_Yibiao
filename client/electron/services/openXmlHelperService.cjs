@@ -129,11 +129,18 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       },
     });
 
+    let recentStderr = '';
+    let exitedUnexpectedly = false;
     next.stdout.setEncoding('utf8');
     next.stderr.setEncoding('utf8');
     next.stdout.on('data', handleStdoutChunk);
     next.stderr.on('data', (chunk) => {
-      log('openxml.helper.stderr', { message: String(chunk || '').trim() });
+      const text = String(chunk || '').trim();
+      if (text) {
+        // 仅保留末尾一小段标准错误输出，供异常退出时附带在报错中定位根因。
+        recentStderr = `${recentStderr}\n${text}`.trim().slice(-500);
+      }
+      log('openxml.helper.stderr', { message: text });
     });
     next.on('error', (error) => {
       log('openxml.helper.spawn_error', { error: compactLogError(error) });
@@ -148,8 +155,15 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       if (child === next) {
         child = null;
         stdoutBuffer = '';
-        rejectPending(new Error('Open XML 助手已退出'));
+        exitedUnexpectedly = true;
       }
+    });
+    // 等待 stdio 排空后再拒绝待处理任务，确保启动瞬间崩溃的 stderr 内容已收集完整。
+    next.on('close', () => {
+      if (!exitedUnexpectedly) return;
+      exitedUnexpectedly = false;
+      const detail = recentStderr.replace(/\s+/g, ' ').trim();
+      rejectPending(new Error(detail ? `Open XML 助手已退出：${detail}` : 'Open XML 助手已退出'));
     });
 
     child = next;
@@ -270,6 +284,7 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       }
 
       const jobDir = getOpenXmlJobDir(app, jobId);
+      try {
       fs.mkdirSync(jobDir, { recursive: true });
       fs.writeFileSync(path.join(jobDir, 'request.json'), `${JSON.stringify({ ...request, action: jobAction }, null, 2)}\n`, 'utf8');
       if (typeof prepare === 'function') {
@@ -336,6 +351,11 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
       }
 
       return { ...result, jobDir };
+      } catch (error) {
+        error.openxml = { action: jobAction, jobId, jobDir,
+          requestPath: path.join(jobDir, 'request.json'), resultPath: path.join(jobDir, 'result.json') };
+        throw error;
+      }
     }, signal);
   }
 
@@ -352,7 +372,7 @@ function createHelperRunner({ app, writeLog, ensureExecutable, name }) {
 }
 
 /** 拉起 Open XML 助手，按任务目录提交动作并等待完成信号。 */
-function createOpenXmlHelperService({ app, configStore } = {}) {
+function createOpenXmlHelperService({ app } = {}) {
   let debugBuildPromise = null;
   let previewAssetPromise = null;
   let previewActive = null;
@@ -363,9 +383,9 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
   const previewCache = new Map();
   const logger = createDeveloperLogger({
     app,
-    config: configStore?.load?.() || {},
     moduleName: 'openxml-helper',
     name: 'openxml-helper',
+    daily: true,
   });
 
   function writeLog(event, payload = {}) {
@@ -585,7 +605,7 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
         const references = new Set($('img').toArray().map(element => $(element).attr('data-yb-asset-ref')));
         for (const reference of references) {
           if (!reference || reference.includes('\\') || path.isAbsolute(reference) || reference.includes(':') || reference.split('/').includes('..')) {
-            throw new Error('Word 配图引用必须是图片根目录内的相对路径');
+            throw new Error(`Word 配图引用必须是图片根目录内的相对路径，当前为：${reference || '（空）'}`);
           }
           const target = path.join(temporaryAssets, reference);
           fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -624,11 +644,14 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
           },
           // 整本导出并入的已填商务模版（工作区相对路径）及各章节块号。
           ...(options.businessTemplate ? { business_template: options.businessTemplate } : {}),
+          // 整本导出原样并入的外部单文件 Word 章节（如用户上传的已标价工程量清单 docx）。
+          ...(options.externalChapters?.length ? { external_chapters: options.externalChapters } : {}),
           // 有目录时另存只含目录页的小文档，供复测目录页数。
           ...(options.tocMeasure ? { toc_measure: true } : {}),
         },
         // 整本转换使用正式任务队列，避免占用样张预览队列及其两分钟时限。
         timeoutMs: options.wholeDocument ? 30 * 60 * 1000 : TEMPLATE_PREVIEW_TIMEOUT_MS,
+        signal: options.signal,
       });
 
       return {
@@ -642,6 +665,9 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
         tocOnlyBytes: result.toc?.tocOnly ? new Uint8Array(fs.readFileSync(path.join(result.jobDir, result.toc.tocOnly))) : null,
         pageRefs: result.pageRefs || null,
       };
+    } catch (error) {
+      options.onFailure?.(error, { temporaryAssets });
+      throw error;
     } finally {
       // 清理不抛错；计数在清理后归还，存储清理不会与之并发。
       if (result) await removeHelperDir(result.jobDir, getOpenXmlJobsDir(app));
@@ -654,7 +680,7 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
    * 把测量得到的页码写入整本导出目录和页码引用的域缓存值；完整文档和只含目录的小文档共用。
    * pageNumbers / pageRefs 为 null 时不回填对应部分，返回新文档和未写入页码的目录条数、页码引用数。
    */
-  async function fillTocPageNumbers(bytes, pageNumbers, pageRefs = null) {
+  async function fillTocPageNumbers(bytes, pageNumbers, pageRefs = null, { signal } = {}) {
     let result;
     activeJobCount += 1;
     try {
@@ -668,6 +694,7 @@ function createOpenXmlHelperService({ app, configStore } = {}) {
         },
         prepare: (jobDir) => fs.writeFileSync(path.join(jobDir, 'input.docx'), bytes),
         timeoutMs: 10 * 60 * 1000,
+        signal,
       });
       return {
         bytes: new Uint8Array(fs.readFileSync(path.join(result.jobDir, 'output.docx'))),

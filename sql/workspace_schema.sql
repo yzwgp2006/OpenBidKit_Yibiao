@@ -4,7 +4,7 @@
 -- 1. 本文件用于开源开发者阅读、评审和排查问题，展示 workspace/yibiao.sqlite 的目标完整表结构。
 -- 2. 用户运行客户端时不需要手动执行本文件。
 -- 3. 客户端运行时建表和升级以 Electron Main 侧 migration 代码为准。
--- 4. 当前运行代码已落地 technical_plan_* v1、duplicate_check_* / rejection_check_* v2、knowledge_* v3、technical_plan_global_fact_groups v4、标段兼容 v5/v6、标段选择 v7、旧待选择标段兼容字段 v8、工作流类型和原方案文件状态 v9、招标解析项选择配置 v10、知识库排序 v11、废标项检查多投标文件 v12、已有方案目录配置 v13、多标段优化状态 v14、导出模板库 v15、多招标文件 v16、全文图片编排 v17、目录字数控制 v18、全局事实补全模式 v22、可行性研究报告 v23、官方 API 开票信息 v24、统一生成配置 v25、单企业资信库 v26、导出模板样式范围 v32、暗标合规检查 v38、规则和页码应答依据 v43、资信库企业资料补充字段 v44 目标结构。
+-- 4. 当前运行代码已落地 technical_plan_* v1、duplicate_check_* / rejection_check_* v2、knowledge_* v3、technical_plan_global_fact_groups v4、标段兼容 v5/v6、标段选择 v7、旧待选择标段兼容字段 v8、工作流类型和原方案文件状态 v9、招标解析项选择配置 v10、知识库排序 v11、废标项检查多投标文件 v12、已有方案目录配置 v13、多标段优化状态 v14、导出模板库 v15、多招标文件 v16、全文图片编排 v17、目录字数控制 v18、全局事实补全模式 v22、可行性研究报告 v23、官方 API 开票信息 v24、统一生成配置 v25、单企业资信库 v26、导出模板样式范围 v32、暗标合规检查 v38、规则和页码应答依据 v43、资信库企业资料补充字段 v44、投标文件 AI 调整启用标记 v45、已标价工程量清单文件状态 v49、暗标自动识别状态 v50 目标结构。
 -- 5. 每次表结构调整后，需要同步更新本文件和 runtime migration 版本。
 -- 6. 本文件不保存历史版本，每次更新都写入最新目标完整结构。
 
@@ -14,7 +14,7 @@ PRAGMA busy_timeout = 5000;
 
 -- 目标完整结构版本。
 -- 运行时代码应通过 PRAGMA user_version 判断是否需要自动升级。
-PRAGMA user_version = 44;
+PRAGMA user_version = 50;
 
 -- ============================================================================
 -- 技术方案 technical_plan_*（v1 已落地）
@@ -47,6 +47,18 @@ CREATE TABLE IF NOT EXISTS technical_plan_meta (
   original_plan_markdown_chars INTEGER NOT NULL DEFAULT 0,
   original_plan_parser_label TEXT,
   original_plan_imported_at TEXT,
+  -- v49 用户上传的已标价工程量清单状态
+  priced_boq_file_name TEXT,
+  priced_boq_markdown_path TEXT,
+  priced_boq_markdown_hash TEXT,
+  priced_boq_markdown_chars INTEGER NOT NULL DEFAULT 0,
+  priced_boq_parser_label TEXT,
+  priced_boq_source_path TEXT,
+  priced_boq_source_kind TEXT,
+  priced_boq_imported_at TEXT,
+  -- v50 当前投标范围工作副本的暗标自动识别结论与来源哈希
+  dark_bid_mode TEXT,
+  dark_bid_source_hash TEXT,
   -- v8 旧版 Step01 多标段待选择恢复状态（新流程仅用于兼容清理）
   pending_tender_markdown_path TEXT,
   pending_tender_file_name TEXT,
@@ -55,6 +67,7 @@ CREATE TABLE IF NOT EXISTS technical_plan_meta (
   pending_tender_total_declared INTEGER,
   pending_tender_created_at TEXT,
   bid_sections_json TEXT,
+  bid_section_auto_result_json TEXT,
   bid_section_extraction_status TEXT NOT NULL DEFAULT 'idle',
   bid_section_extraction_error TEXT,
   -- 目录生成成功时固化的字数控制生效快照；当前可编辑配置在统一生成配置表。
@@ -62,6 +75,8 @@ CREATE TABLE IF NOT EXISTS technical_plan_meta (
   outline_project_name TEXT,
   outline_project_overview TEXT,
   content_generation_runtime_json TEXT,
+  -- v45 用户确认启用投标文件 AI 调整的时间；为空时目录和正文仍可手动调整。
+  document_adjustment_enabled_at TEXT,
   -- v6 兼容字段（旧版客户端遗留，新代码不再使用但保留以兼容）
   current_bid_section_id TEXT,
   bid_sections_extracted INTEGER,
@@ -78,6 +93,7 @@ CREATE TABLE IF NOT EXISTS technical_plan_generation_config (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   bid_analysis_mode TEXT NOT NULL DEFAULT 'key',
   bid_section_mode TEXT NOT NULL DEFAULT 'single',
+  bid_section_auto_enabled INTEGER NOT NULL DEFAULT 0,
   outline_mode TEXT NOT NULL DEFAULT 'response-file',
   outline_expansion_mode TEXT NOT NULL DEFAULT 'ai-complement',
   minimum_words INTEGER NOT NULL DEFAULT 0,
@@ -88,13 +104,14 @@ CREATE TABLE IF NOT EXISTS technical_plan_generation_config (
   export_template_id TEXT NOT NULL DEFAULT '',
   -- v32 模板样式范围：ai-only 仅 AI 生成目录，document 整个文件；页面基础布局始终全文件。
   export_template_scope TEXT NOT NULL DEFAULT 'ai-only',
+  -- v48 按模板统一标题序号：1 开启（商务模版章节按导出模板统一编号），0 关闭（商务模版章节保留原模板标题和序号）。
+  unify_heading_numbering INTEGER NOT NULL DEFAULT 1,
   use_ai_images INTEGER NOT NULL DEFAULT 1,
-  use_mermaid_images INTEGER NOT NULL DEFAULT 1,
   use_html_images INTEGER NOT NULL DEFAULT 1,
-  html_image_types TEXT NOT NULL DEFAULT '',
   table_requirement TEXT NOT NULL DEFAULT 'heavy',
   image_quantity INTEGER NOT NULL DEFAULT 30,
-  html_image_optimization INTEGER NOT NULL DEFAULT 0,
+  -- v47 HTML 与 SVG 统一使用 Coding 绘图优化开关，并移除 Mermaid 与 HTML 允许类型列。
+  coding_image_optimization INTEGER NOT NULL DEFAULT 0,
   word_count_repair INTEGER NOT NULL DEFAULT 0,
   layout_check INTEGER NOT NULL DEFAULT 0,
   -- v37 配图布局开关：1 表示用户未手动关闭；实际是否生效还取决于配图比例档位默认份额。

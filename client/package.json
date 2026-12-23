@@ -7,10 +7,14 @@
   "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/prepare-mutool.cjs && node scripts/verify-orchestrator.cjs",
     "dev": "concurrently -k -n vite,electron -c blue,magenta \"vite --host 127.0.0.1 --port 5173 --strictPort\" \"wait-on http://127.0.0.1:5173 && cross-env ELECTRON_RENDERER_URL=http://127.0.0.1:5173 electron .\"",
     "build": "tsc --noEmit && vite build",
+    "predist": "node scripts/prepare-mutool.cjs --arch all && node scripts/verify-orchestrator.cjs",
     "dist": "npm run build && node scripts/prepare-openxml-helper.cjs && node scripts/prepare-diagnosis-source.cjs && electron-builder",
+    "predist:win": "node scripts/prepare-mutool.cjs --platform win32 --arch x64 && node scripts/verify-orchestrator.cjs",
     "dist:win": "npm run build && node scripts/prepare-openxml-helper.cjs --platform win32 --arch x64 && node scripts/prepare-diagnosis-source.cjs && electron-builder --win",
+    "predist:mac": "node scripts/prepare-mutool.cjs --platform darwin --arch all && node scripts/verify-orchestrator.cjs",
     "dist:mac": "npm run build && node scripts/prepare-openxml-helper.cjs --platform darwin --arch all && node scripts/prepare-diagnosis-source.cjs && electron-builder --mac",
     "postinstall": "patch-package --error-on-fail --error-on-warn && electron-builder install-app-deps",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
@@ -19,6 +23,7 @@
     "prepare-openxml-helper": "node scripts/prepare-openxml-helper.cjs",
     "prepare-diagnosis-source": "node scripts/prepare-diagnosis-source.cjs",
     "verify-agent-tools": "node scripts/verify-agent-tools.cjs",
+    "verify-orchestrator": "node scripts/verify-orchestrator.cjs",
     "smoke:electron-native": "electron scripts/electron-native-smoke.cjs",
     "start": "electron ."
   },
@@ -62,10 +67,24 @@
           ]
         },
         {
+          "from": "vendor/mutool/win32-${arch}",
+          "to": "mutool/win32-${arch}",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
           "from": "vendor/diagnosis-source",
           "to": "diagnosis-source",
           "filter": [
             "**/*"
+          ]
+        },
+        {
+          "from": "vendor/orchestrator",
+          "to": "orchestrator",
+          "filter": [
+            "**/*.wasm"
           ]
         }
       ],
@@ -115,10 +134,24 @@
           ]
         },
         {
+          "from": "vendor/mutool/darwin-${arch}",
+          "to": "mutool/darwin-${arch}",
+          "filter": [
+            "**/*"
+          ]
+        },
+        {
           "from": "vendor/diagnosis-source",
           "to": "diagnosis-source",
           "filter": [
             "**/*"
+          ]
+        },
+        {
+          "from": "vendor/orchestrator",
+          "to": "orchestrator",
+          "filter": [
+            "**/*.wasm"
           ]
         }
       ],
@@ -167,6 +200,7 @@
     "artifactName": "Yibiao-${version}-${os}-${arch}.${ext}"
   },
   "dependencies": {
+    "@antv/infographic": "^0.2.20",
     "@docx-editor.dev/core": "2.15.0",
     "@docx-editor.dev/react": "2.15.0",
     "@earendil-works/pi-ai": "0.80.10",
@@ -193,7 +227,6 @@
     "markdown-it": "^14.2.0",
     "markdown-it-cjk-friendly": "^2.0.2",
     "markdown-it-task-lists": "^2.1.1",
-    "mermaid": "^11.14.0",
     "mime-types": "^3.0.2",
     "pdf-parse": "^2.4.5",
     "pdfjs-dist": "^5.7.284",

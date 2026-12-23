@@ -93,7 +93,7 @@ jobs:
   build-windows:
     name: Build Windows
     needs: create-release
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     defaults:
       run:
@@ -146,6 +146,12 @@ jobs:
         if: steps.cache-openxml-helper.outputs.cache-hit != 'true'
         run: node scripts/prepare-openxml-helper.cjs --platform win32 --arch x64
 
+      - name: Prepare PDF to Word converter
+        uses: ./.github/actions/prepare-mutool
+        with:
+          platform: win32
+          arch: x64
+
       - name: Smoke test Electron native dependencies
         run: npm run smoke:electron-native
 
@@ -176,6 +182,15 @@ jobs:
 
       - name: Prepare diagnosis source
         run: node scripts/prepare-diagnosis-source.cjs
+
+      - name: Download orchestrator wasm
+        env:
+          GH_TOKEN: ${{ secrets.PRO_ORCHESTRATOR_TOKEN }}
+          PRO_REPO: ${{ vars.PRO_ORCHESTRATOR_REPO || 'FB208/OpenBidKit_Yibiao_Pro' }}
+        run: |
+          mkdir -p vendor/orchestrator
+          gh release download --repo "$PRO_REPO" --pattern "orchestrator.wasm" --dir vendor/orchestrator --clobber
+          node scripts/verify-orchestrator.cjs
 
       - name: Build Windows NSIS and ZIP artifacts
         run: npx electron-builder --win nsis zip --publish never -c.npmRebuild=false
@@ -271,6 +286,12 @@ jobs:
         if: steps.cache-openxml-helper.outputs.cache-hit != 'true'
         run: node scripts/prepare-openxml-helper.cjs --platform darwin --arch ${{ matrix.arch }}
 
+      - name: Prepare PDF to Word converter
+        uses: ./.github/actions/prepare-mutool
+        with:
+          platform: darwin
+          arch: ${{ matrix.arch }}
+
       - name: Smoke test Electron native dependencies
         run: npm run smoke:electron-native
 
@@ -317,6 +338,15 @@ jobs:
 
       - name: Prepare diagnosis source
         run: node scripts/prepare-diagnosis-source.cjs
+
+      - name: Download orchestrator wasm
+        env:
+          GH_TOKEN: ${{ secrets.PRO_ORCHESTRATOR_TOKEN }}
+          PRO_REPO: ${{ vars.PRO_ORCHESTRATOR_REPO || 'FB208/OpenBidKit_Yibiao_Pro' }}
+        run: |
+          mkdir -p vendor/orchestrator
+          gh release download --repo "$PRO_REPO" --pattern "orchestrator.wasm" --dir vendor/orchestrator --clobber
+          node scripts/verify-orchestrator.cjs
 
       - name: Preload Electron macOS runtime
         run: |

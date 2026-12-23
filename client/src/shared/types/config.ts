@@ -75,8 +75,10 @@ export interface FileParserConfig {
 
 export interface ComponentsConfig {
   file_parser: FileParserConfig;
-  mermaid_concurrency_limit: number;
-  html_concurrency_limit: number;
+  coding_image_concurrency_limit: number;
+  jev_base_url: string;
+  jev_model_name: string;
+  jev_api_key: string;
 }
 
 export interface ClientConfig extends AiConfig {
@@ -89,6 +91,7 @@ export interface ClientConfig extends AiConfig {
   gpu_hardware_acceleration_enabled?: boolean;
   gpu_hardware_acceleration_configured?: boolean;
   export_format?: import('./exportFormat').ExportFormatConfig;
+  technical_plan_default_export_template_id?: string;
   developer_mode?: boolean;
   developer_token_stats_auto_open?: boolean;
   developer_agent_monitor_auto_open?: boolean;

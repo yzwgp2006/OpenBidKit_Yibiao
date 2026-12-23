@@ -1,12 +1,12 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { dialog } = require('electron');
 const AdmZip = require('adm-zip');
 const mimeTypes = require('mime-types');
 const { formatDocumentParseError, isLibreOfficeMissingError, normalizeDocumentParseError } = require('./documentParseErrors.cjs');
 const { compactLogError, createDeveloperLogger, textMetrics } = require('../utils/developerLog.cjs');
-const { getImportedImagesDir } = require('../utils/paths.cjs');
+const { getBundledMutoolPath, getImportedImagesDir } = require('../utils/paths.cjs');
+const { copyFileToWorkspace } = require('../utils/workspaceFile.cjs');
 
 const parserLabels = {
   local: '本地解析',
@@ -36,19 +36,16 @@ async function persistTenderSourceDocx(sourcePath, destPath) {
   const output = String(destPath || '').trim();
   if (!input || !output) return false;
   const ext = path.extname(input).toLowerCase();
-  await fs.mkdir(path.dirname(output), { recursive: true });
   if (ext === '.docx') {
-    await fs.copyFile(input, output);
+    await copyFileToWorkspace(input, output);
   } else if (ext === '.doc' || ext === '.wps') {
     const { withLegacyWordDocxFile } = await import('./doc2markdown/convert.mjs');
     await withLegacyWordDocxFile(input, async (docxPath) => {
-      await fs.copyFile(docxPath, output);
+      await copyFileToWorkspace(docxPath, output);
     });
   } else {
     return false;
   }
-  // Windows 复制会保留源文件只读属性，工作区副本统一改为可写。
-  await fs.chmod(output, 0o666);
   return true;
 }
 
@@ -112,6 +109,7 @@ function summarizeParserForLog(parser, options = {}) {
   };
 }
 
+/** 将招标 PDF 的文字层回调传给本地解析器。 */
 async function parseLocalDocument(filePath, options = {}) {
   const ext = path.extname(filePath).toLowerCase();
 
@@ -123,6 +121,8 @@ async function parseLocalDocument(filePath, options = {}) {
   return convertPathToMarkdown(filePath, {
     includeImages: options.preserveImages,
     imageResolver: options.imageResolver,
+    onLegacyDocxConverted: options.onLegacyDocxConverted,
+    onPdfTextLayer: options.onPdfTextLayer,
   });
 }
 
@@ -526,12 +526,12 @@ async function replaceMatchesAsync(text, pattern, createReplacement) {
   return parts.join('');
 }
 
+// 按当前解析器配置解析文档并记录诊断过程。
 async function parseDocumentWithConfig(app, filePath, config, options = {}) {
   const startedAt = Date.now();
   const parser = resolveFileParser(config, filePath);
   const developerLogger = createDeveloperLogger({
     app,
-    config,
     moduleName: 'file-parser',
     name: path.basename(filePath || 'document'),
     meta: summarizeParserForLog(parser, options),
@@ -552,9 +552,19 @@ async function parseDocumentWithConfig(app, filePath, config, options = {}) {
   const provider = parser.provider;
   const preserveImages = options.preserveImages === true;
   const assets = preserveImages ? createAssetContext(app, options.assetScope || 'documents') : null;
-  const parseOptions = { preserveImages, assets, imageResolver: createImageResolver(assets) };
+  const parseOptions = {
+    preserveImages,
+    assets,
+    imageResolver: createImageResolver(assets),
+    onLegacyDocxConverted: options.onLegacyDocxConverted,
+    onPdfTextLayer: options.onPdfTextLayer,
+  };
   let markdown = '';
   try {
+    if (options.onPdfTextLayer && provider !== 'local') {
+      const { readPdfTextLayer } = await import('./doc2markdown/convert.mjs');
+      options.onPdfTextLayer(await readPdfTextLayer(filePath));
+    }
     if (provider === 'mineru-agent-api') {
       markdown = await parseWithMineruAgent(filePath, parseOptions);
     } else if (provider === 'mineru-accurate-api') {
@@ -584,18 +594,27 @@ async function parseDocumentWithConfig(app, filePath, config, options = {}) {
 }
 
 function createFileService({ app, configStore } = {}) {
+  // 延迟加载 Electron dialog，避免纯 Node/utilityProcess 复用文档解析能力时受主进程模块限制。
+  const { dialog } = require('electron');
   /** 拖拽上传等场景直接给定文件路径时跳过系统选择弹窗 */
   function normalizeProvidedFilePaths(filePaths) {
     if (!Array.isArray(filePaths)) return [];
     return filePaths.map((item) => String(item || '').trim()).filter(Boolean);
   }
 
+  // 逐份解析，只有招标 PDF 需要记录原始文字层。
   async function importTechnicalPlanDocument(documentLabel = '招标文件', options = {}) {
     const label = String(documentLabel || '招标文件').trim() || '招标文件';
     const multiple = options?.multiple === true;
-const config = configStore ? configStore.load() : { components: { file_parser: { provider: 'local' } } };
+    const config = configStore ? configStore.load() : { components: { file_parser: { provider: 'local' } } };
     const provider = config.components?.file_parser?.provider || 'local';
-    const supportedExtensions = getSelectableExtensions(provider);
+    const providerExtensions = getSelectableExtensions(provider);
+    const allowedExtensionList = Array.isArray(options?.allowedExtensions)
+      ? options.allowedExtensions.map((ext) => String(ext || '').trim().toLowerCase()).filter(Boolean)
+      : null;
+    const supportedExtensions = allowedExtensionList
+      ? new Set(allowedExtensionList.filter((ext) => providerExtensions.has(ext) || ['.pdf', '.docx', '.doc'].includes(ext)))
+      : providerExtensions;
     let selectedPaths = normalizeProvidedFilePaths(options?.filePaths);
     if (!multiple && selectedPaths.length > 1) {
       selectedPaths = selectedPaths.slice(0, 1);
@@ -605,8 +624,8 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
         title: `选择${label}`,
         properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
         filters: [
-          { name: parserLabels[provider] || label, extensions: [...supportedExtensions].map((item) => item.slice(1)) },
-          { name: '所有文件', extensions: ['*'] },
+          { name: allowedExtensionList ? label : (parserLabels[provider] || label), extensions: [...supportedExtensions].map((item) => item.slice(1)) },
+          ...(allowedExtensionList ? [] : [{ name: '所有文件', extensions: ['*'] }]),
         ],
       });
 
@@ -622,16 +641,21 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
       const ext = path.extname(filePath).toLowerCase();
       const parser = resolveFileParser(config, filePath);
       if (!supportedExtensions.has(ext)) {
-        errors.push(`${path.basename(filePath)}：当前${parserLabels[provider] || '解析方式'}不支持该文件格式`);
+        const allowedHint = allowedExtensionList
+          ? `仅支持 ${[...supportedExtensions].map((item) => item.slice(1).toUpperCase()).join(' / ')} 格式`
+          : `当前${parserLabels[provider] || '解析方式'}不支持该文件格式`;
+        errors.push(`${path.basename(filePath)}：${allowedHint}`);
         continue;
       }
 
+      let pdfHasTextLayer;
       let fileContent = '';
       try {
         const assetHash = crypto.createHash('sha1').update(filePath).digest('hex').slice(0, 12);
         fileContent = (await parseDocumentWithConfig(app, filePath, config, {
           assetScope: `${options?.assetScopePrefix || 'technical-plan'}-${assetHash}`,
           preserveImages: options.preserveImages === true,
+          onPdfTextLayer: options.tender && ext === '.pdf' ? (present) => { pdfHasTextLayer = present; } : undefined,
         })).trim();
       } catch (error) {
         errors.push(`${path.basename(filePath)}：${formatImportError(error, filePath)}`);
@@ -644,6 +668,7 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
       }
 
       parsedDocuments.push({
+        pdfHasTextLayer,
         file_content: fileContent,
         file_name: path.basename(filePath),
         source_path: filePath,
@@ -654,7 +679,7 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
     }
 
     if (!parsedDocuments.length) {
-      return { success: false, message: errors[0] || '未提取到有效 Markdown 内容，请检查文件内容', documents: [] };
+      return { success: false, message: (options.tender ? errors.join('；') : errors[0]) || '未提取到有效 Markdown 内容，请检查文件内容', documents: [] };
     }
 
     const fallbackToLocal = parsedDocuments.some((item) => item.fallback_to_local);
@@ -676,8 +701,19 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
   }
 
   return {
+    // 选择和拖入招标文件共用此入口。
     async importDocument(options = {}) {
-      return importTechnicalPlanDocument('招标文件', options);
+      return importTechnicalPlanDocument('招标文件', { ...options, tender: true });
+    },
+
+    // 转换错误交给整批导入处理，保留原文件名和程序错误。
+    async convertTenderPdf(source, output) {
+      const { convertTenderPdfToDocx } = await import('./doc2markdown/convert.mjs');
+      try {
+        await convertTenderPdfToDocx(getBundledMutoolPath(app), source, output);
+      } catch (error) {
+        throw new Error(`${path.basename(source)}：PDF 转 Word 失败：${error.message}`, { cause: error });
+      }
     },
 
     persistTenderSourceDocx,
@@ -767,13 +803,14 @@ const config = configStore ? configStore.load() : { components: { file_parser: {
 
     async selectDuplicateCheckFiles(options = {}) {
       const multiple = options?.multiple !== false;
+      const title = String(options?.title || '').trim() || (multiple ? '选择投标文件' : '选择招标文件');
       let selectedPaths = normalizeProvidedFilePaths(options?.filePaths);
       if (!multiple && selectedPaths.length > 1) {
         selectedPaths = selectedPaths.slice(0, 1);
       }
       if (!selectedPaths.length) {
         const result = await dialog.showOpenDialog({
-          title: multiple ? '选择投标文件' : '选择招标文件',
+          title,
           properties: multiple ? ['openFile', 'multiSelections'] : ['openFile'],
           filters: [
             { name: '标书文档', extensions: [...duplicateCheckSupportedExtensions].map((item) => item.slice(1)) },

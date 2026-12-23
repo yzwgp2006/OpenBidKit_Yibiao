@@ -183,12 +183,32 @@ test('只做可执行性校验：定位不唯一、找不到、补充位置没�
   assert.match(await message({ positions: [...POSITIONS, { id: 'p9', at: 'b7', op: 'insert', before: '甲' }] }), /p9：b7 标有〔不可标记〕/);
   assert.match(await message({ removals: [...REMOVALS, { at: 'b10', text: '不存在' }] }), /removals 第 3 项（b10）：在 b10 中找不到/);
   assert.match(await message({ removals: [...REMOVALS, { at: 'b5', text: '所属行业' }] }), /同一段内重叠/);
+  assert.match(await message({
+    removals: [...REMOVALS, { at: 'b0', text: '法定代表人', kind: 'heading-number' }],
+    positions: [...POSITIONS, { id: 'p_overlap', at: 'b0', op: 'span', text: '法定代表人' }],
+    fields: [...baseClassification().fields, ...POSITION_FIELDS, { candidate_id: 'p_overlap', name: '标题测试', subject: '投标人', fill_by: 'ai' }],
+  }), /同一段内重叠/);
   assert.match(await message({ headings: [{ chapter_id: 'n9', at: null }] }), /chapter_id“n9”不是已确认目录的 id/);
   assert.match(await message({ headings: [{ chapter_id: 'n1', at: 'b10' }] }), /标题段 b10 不是该章的段落/);
   assert.match(await message({ headings: [{ chapter_id: 'n1', at: 'b4.r1.c1.p1' }] }), /必须是正文顶层段落/);
   assert.match(await message({ removals: [...REMOVALS, { at: 'b0', text: '法定代表人资格证明书' }], headings: [{ chapter_id: 'n1', at: 'b0' }] }), /文字全部被去掉了/);
   // 补充位置不需要时可以放入忽略。
   await apply({ ...ok, positions: [...POSITIONS, { id: 'p9', at: 'b8', op: 'insert', after: '天津' }], ignored_candidate_ids: [...ok.ignored_candidate_ids, 'p9'] });
+  // 多类前置校验错误同轮汇总返回：补充位置锚点失败 + 补充位置同段重叠 + 扫描候选漏分类，同时不把解析失败的补充位置误报为无效候选。
+  const firstScanned = ok.fields.find((item) => /^c_/.test(item.candidate_id));
+  const combinedError = await message({
+    fields: ok.fields.filter((item) => item.candidate_id !== firstScanned.candidate_id),
+    positions: [
+      ...POSITIONS,
+      { id: 'p9', at: 'b1', op: 'span', text: '不存在的文字' },
+      { id: 'p10', at: 'b8', op: 'attachment' },
+      { id: 'p11', at: 'b8', op: 'attachment' },
+    ],
+  });
+  assert.match(combinedError, /p9：在 b1 中找不到/);
+  assert.match(combinedError, /p10 与 p11/);
+  assert.match(combinedError, new RegExp(`尚未分类：${firstScanned.candidate_id}`));
+  assert.doesNotMatch(combinedError, /无效候选：.*p9/);
 });
 
 test('写入：补充位置、去掉的原文、择一和附件位生成对应控件，标题段写书签，效果正文按分类显示，回填择一，截章去掉原文', async () => {
@@ -265,7 +285,8 @@ test('标题段：指定其他段落、写 null 表示没有标题段；默认�
 });
 
 // 规则和页码表：Agent 按全部行逐行决定原地填写（from）、照某行新增（like）或整表重建；新增行落在所照行所在的分段。
-const { collectRuleTableSpecs, checkRulePageResult, describeRuleBasis } = require('../electron/services/rulePageCompileTask.cjs');
+const { collectRuleTableSpecs, describeRuleBasis } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
+const { checkRulePageResult } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
 const { buildRuleTableFills } = require('../electron/services/rulePageTables.cjs');
 const { readTemplateLayout } = require('../electron/services/pi/piOpenXmlTool.cjs');
 
@@ -295,9 +316,9 @@ function tableRowsText(xml) {
 
 test('应答依据：按目录标明的依据只给对应评分要求，缺失时明确只依据原文条款', () => {
   const references = { technical: '技术评分', business: '' };
-  assert.equal(describeRuleBasis('technical', references), '本表应答技术部分，参考 技术评分要求.md。');
+  assert.equal(describeRuleBasis('technical', references), '本表应答技术部分，参考 材料/技术评分要求.md。');
   assert.equal(describeRuleBasis('business', references), '本表应答商务部分，本次没有商务评分要求，只依据招标原文条款。');
-  assert.match(describeRuleBasis('both', references), /^本表同时应答技术和商务：技术条目参考 技术评分要求\.md；商务条目本次没有商务评分要求/);
+  assert.match(describeRuleBasis('both', references), /^本表同时应答技术和商务：技术条目参考 材料\/技术评分要求\.md；商务条目本次没有商务评分要求/);
   assert.match(describeRuleBasis(undefined, references), /未指定应答依据/);
 });
 
@@ -451,7 +472,7 @@ test('规则表：分段表格新增行落在所照行的分段、照分段行�
 });
 
 // 可重复条目：Agent 标出的段落条目按条编号、逐条填写，未使用的条目整本导出时删除。
-const { groupFieldUnits, buildFieldsInput } = require('../electron/services/businessTemplateFillTask.cjs');
+const { groupFieldUnits, buildFieldsInput, buildFillUnits, buildConfirmedEntries } = require('../electron/services/contentTools/openxmlBusinessTemplateTool.cjs');
 
 test('可重复条目：字段按条编号并逐条填写，只校验能否执行；未使用的条目回填时标记、截章时删除', async () => {
   const name = 'repeat-source';
@@ -554,7 +575,7 @@ test('可重复条目：字段按条编号并逐条填写，只校验能否执�
 });
 
 // 金额联动：填写 Agent 声明同值和大写，程序只校验能否执行，确认弹窗按来源同步、换算大写。
-const { checkBusinessTemplateFillResult, buildConfirmedEntries } = require('../electron/services/businessTemplateFillTask.cjs');
+const { checkBusinessTemplateFillResult } = require('../electron/services/contentTools/businessAndRuleValidatorTool.cjs');
 
 test('金额联动：links 校验能否执行并记下联动，确认时保留联动；金额换算中文大写', async () => {
   const fields = [
@@ -628,7 +649,6 @@ const { defaultExportFormat } = require('../electron/services/exportFormatDefaul
 const { appendGeneratedChapters } = require('../electron/services/pi/piOpenXmlTool.cjs');
 
 test('商务生成模板：只校验能否执行，占位与已有字段同名时合为同一填写项、新名称须给值；助手追加到底稿末尾并能回填', async () => {
-  const { buildFillUnits } = require('../electron/services/businessTemplateFillTask.cjs');
   const outline = [
     { id: 'n-perf', title: '业绩一览表', content_mode: 'template-fill' },
     { id: 'n-tech', title: '服务方案', content_mode: 'ai-generate' },
@@ -795,51 +815,111 @@ test('整本导出分页：商务生成模板附在商务章节和技术小节�
   assert.ok(on.breakBefore('附录二'), '样式范围外的一级标题同样另起一页');
 });
 
-test('各级标题样式全文生效：商务章节标题段和样式范围外标题套用模板标题样式，封面等前置页保持模版原样', async () => {
-  samples.buildDocx(planDir, 'heading-style-source.docx', [
-    para([run('投标文件', '<w:sz w:val="52"/>')], '<w:jc w:val="center"/>'), para('封面正文'),
-    para('授权书', '<w:ind w:firstLine="420"/>'), para('授权书正文'),
+test('标题样式遵循模板样式范围，按模板统一标题序号独立控制商务模版编号与标题原编号保留', async () => {
+  const { candidates } = await scanFile('heading-style-source', [
+    para([run('投标文件', '<w:sz w:val="52"/>')], '<w:jc w:val="center"/>'),
+    para('封面正文'),
+    para('附件1：授权书', '<w:ind w:firstLine="420"/>'),
+    para('（按招标文件格式填写）'),
+    para('授权书正文：____'),
     sectPr(),
-  ].join(''));
-  const chapters = [
+  ].join(''), [
     { id: 'c0', title: '投标文件封面', auto_fill: true, start_block: 0, end_block: 2 },
-    { id: 'c1', title: '授权书', auto_fill: true, start_block: 2, end_block: 4 },
-  ];
-  const chapter = (id, title, number) => `<section data-yb-business-chapter="${id}" data-yb-business-level="1" data-yb-business-title="${title}"${number ? ` data-yb-outline-number="${number}"` : ' data-yb-front-page="true"'} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="false" data-yb-export-page-template="business"></section>`;
-  const html = [
-    chapter('c0', '投标文件封面'),
-    chapter('c1', '授权书', '2'),
-    '<section data-yb-export-template="false" data-yb-export-page-template="false"><h1 data-yb-outline-number="3">附录</h1><p>正文</p></section>',
-  ].join('\n');
+    { id: 'c1', title: '授权书', auto_fill: true, start_block: 2, end_block: 5 },
+  ]);
+  const blank = candidates.find((item) => item.kind === 'text-placeholder');
+  assert.ok(blank, '扫描到授权书正文空位');
+  const applied = await service.runJob({
+    action: 'apply-template-fields',
+    request: {
+      input: 'technical-plan/heading-style-source.docx',
+      output: 'technical-plan/heading-style-template.docx',
+      fields_output: 'technical-plan/heading-style-fields.json',
+      fields: [{ candidate_id: blank.candidate_id, name: '授权内容', subject: '投标人', fill_by: 'ai' }],
+      ignored_candidate_ids: [],
+      removals: [
+        { at: 'b2', text: '附件1：', kind: 'heading-number' },
+        { at: 'b3', text: '（按招标文件格式填写）' },
+      ],
+    },
+  });
+  const preview = fs.readFileSync(path.join(applied.jobDir, 'template-preview.txt'), 'utf8');
+  assert.match(preview, /〔标题原编号：附件1：〕/, '效果正文区分显示标题原编号');
+  assert.match(preview, /〔已去掉：（按招标文件格式填写）〕/, '效果正文正常显示普通格式移除');
+  const chapters = JSON.parse(fs.readFileSync(path.join(planDir, 'heading-style-fields.json'), 'utf8')).chapters;
+
+  // 单章预览去掉普通格式说明，保留标题原编号并解壳。
+  const sliced = await service.runJob({
+    action: 'slice-template-chapter',
+    request: {
+      input: 'technical-plan/heading-style-template.docx',
+      start_block: chapters[1].start_block,
+      end_block: chapters[1].end_block,
+    },
+  });
+  const slicedXml = new AdmZip(path.join(sliced.jobDir, 'chapter.docx')).readAsText('word/document.xml');
+  assert.match(slicedXml, /附件1：/, '单章预览保留标题原编号');
+  assert.doesNotMatch(slicedXml, /yibiao:heading-number:/, '单章预览解壳不留标题原编号控件');
+  assert.doesNotMatch(slicedXml, /按招标文件格式填写/, '单章预览仍去掉普通格式说明');
+
   const format = {
     ...defaultExportFormat,
     headings: defaultExportFormat.headings.map((heading, index) => (index === 0
       ? { ...heading, font: '楷体', size: '三号', alignment: '左对齐', bold: true, text_color: '#FF0000', spacing_before_pt: 24, first_line_indent_chars: 2, numbering_format: 'custom', numbering_template: '第{zh}章' }
       : heading)),
   };
-  const converted = await service.createRestrictedHtmlDocx(html, format, {
-    copyAssets: true,
-    wholeDocument: true,
-    businessTemplate: { input: 'technical-plan/heading-style-source.docx', chapters },
-  });
-  const zip = new AdmZip(Buffer.from(converted.bytes));
-  const paragraphs = [...zip.readAsText('word/document.xml').matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
-  const find = (value) => paragraphs.find((paragraph) => [...paragraph.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((match) => match[1]).join('') === value);
-  const styled = (paragraph) => paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph);
+  const renderCase = async ({ useTemplate, unifyNumber }) => {
+    const chapter = (id, title, number) => `<section data-yb-business-chapter="${id}" data-yb-business-level="1" data-yb-business-title="${title}"${number ? ` data-yb-outline-number="${number}"` : (id === 'c0' ? ' data-yb-front-page="true"' : '')} data-yb-anchor-start="" data-yb-anchor-end="" data-yb-export-template="${useTemplate}" data-yb-export-page-template="business"></section>`;
+    const html = [
+      chapter('c0', '投标文件封面', ''),
+      chapter('c1', '授权书', unifyNumber ? '2' : ''),
+      `<section data-yb-export-template="${useTemplate}" data-yb-export-page-template="${useTemplate}"><h1 data-yb-outline-number="3">附录</h1><p>正文</p></section>`,
+    ].join('\n');
+    const converted = await service.createRestrictedHtmlDocx(html, format, {
+      copyAssets: true,
+      wholeDocument: true,
+      businessTemplate: { input: 'technical-plan/heading-style-template.docx', chapters },
+    });
+    const zip = new AdmZip(Buffer.from(converted.bytes));
+    const docXml = zip.readAsText('word/document.xml');
+    const paragraphs = [...docXml.matchAll(/<w:p[ >][\s\S]*?<\/w:p>/g)].map((match) => match[0]);
+    const find = (value) => paragraphs.find((paragraph) => [...paragraph.matchAll(/<w:t(?: [^>]*)?>([^<]*)<\/w:t>/g)].map((match) => match[1]).join('') === value);
+    const styled = (paragraph) => Boolean(paragraph) && paragraph.includes('w:eastAsia="楷体"') && /<w:color w:val="FF0000" ?\/>/.test(paragraph);
+    return { zip, docXml, find, styled };
+  };
 
-  const title = find('第二章 授权书');
-  assert.ok(title, '商务章节标题按模板格式编号');
-  assert.ok(styled(title) && /<w:sz w:val="32" ?\/>/.test(title) && /<w:b ?\/>/.test(title), '字体、字号、颜色、加粗套用一级标题样式');
-  assert.match(title, /<w:jc w:val="left" ?\/>/);
-  assert.match(title, /w:before="480"/);
-  assert.match(title, /<w:ind w:firstLine="420" ?\/>/, '首行缩进保留模版原样');
-  assert.ok(!find('授权书正文').includes('楷体'), '表单正文保持模版原样');
-  assert.ok(!styled(find('投标文件')), '前置页的封面标题保持模版原样');
+  // 1. 仅技术方案 + 开启统一标题序号：商务保留原模板标题外观，但去掉原编号并套用导出模板编号。
+  const aiOnlyUnified = await renderCase({ useTemplate: false, unifyNumber: true });
+  const aiOnlyTitle = aiOnlyUnified.find('第二章 授权书');
+  assert.ok(aiOnlyTitle, '仅技术方案且开启统一序号时，去掉原标题编号并按模板编号');
+  assert.ok(!aiOnlyUnified.styled(aiOnlyTitle), '仅技术方案时，商务标题外观保留原模版不套用导出模板');
+  assert.doesNotMatch(aiOnlyUnified.docXml, /按招标文件格式填写/, '普通格式说明始终去掉');
+  const aiOnlyAppendix = aiOnlyUnified.find('第三章 附录');
+  assert.ok(aiOnlyAppendix && !aiOnlyUnified.styled(aiOnlyAppendix), '样式范围外程序标题保持基础外观，但编号格式仍与模板一致');
+  assert.doesNotMatch(aiOnlyUnified.zip.readAsText('word/styles.xml'), /楷体/, '基础默认标题样式不混入模板外观');
 
-  const appendix = find('第三章 附录');
-  assert.ok(appendix && styled(appendix), '样式范围外的标题同样套用并按模板格式编号');
-  assert.doesNotMatch(appendix, /w:firstLine=/, '首行缩进按样式范围，范围外不缩进');
-  assert.match(zip.readAsText('word/styles.xml'), /楷体/, 'Word 的标题样式同样取模板标题样式');
+  // 2. 整个文件 + 开启统一标题序号：商务标题同时套用模板外观与编号，前置页仍保持原样。
+  const docUnified = await renderCase({ useTemplate: true, unifyNumber: true });
+  const docTitle = docUnified.find('第二章 授权书');
+  assert.ok(docTitle && docUnified.styled(docTitle) && /<w:sz w:val="32" ?\/>/.test(docTitle) && /<w:b ?\/>/.test(docTitle), '整个文件时商务标题套用一级标题外观');
+  assert.match(docTitle, /<w:jc w:val="left" ?\/>/);
+  assert.match(docTitle, /w:before="480"/);
+  assert.match(docTitle, /<w:ind w:firstLine="420" ?\/>/, '首行缩进保留模版原样');
+  assert.ok(!docUnified.styled(docUnified.find('投标文件')), '前置页封面标题始终保持模版原样');
+
+  // 3. 仅技术方案 + 关闭统一标题序号：商务保留原模板标题和原编号且解壳，后续章节顺延为第三章。
+  const aiOnlyOriginal = await renderCase({ useTemplate: false, unifyNumber: false });
+  const originalTitle = aiOnlyOriginal.find('附件1：授权书');
+  assert.ok(originalTitle, '关闭统一序号时保留招标原模板标题与原编号');
+  assert.ok(!aiOnlyOriginal.styled(originalTitle), '仅技术方案下商务标题外观保持原模版');
+  assert.doesNotMatch(aiOnlyOriginal.docXml, /yibiao:heading-number:/, '保留原编号时已解壳，不残留内容控件');
+  assert.doesNotMatch(aiOnlyOriginal.docXml, /按招标文件格式填写/, '关闭统一序号时普通格式说明仍去掉');
+  assert.ok(aiOnlyOriginal.find('第三章 附录'), '关闭统一序号后，其余章节编号按整本目录顺延');
+
+  // 4. 整个文件 + 关闭统一标题序号：商务保留原编号，同时套用导出模板标题外观。
+  const docOriginal = await renderCase({ useTemplate: true, unifyNumber: false });
+  const docOriginalTitle = docOriginal.find('附件1：授权书');
+  assert.ok(docOriginalTitle && docOriginal.styled(docOriginalTitle), '整个文件且关闭统一序号时，保留原编号但套用模板标题外观');
 });
 
 test('回填不改取值文字：后文是另一个标签时只补空格，取值与后文重复的字由填写 Agent 按原句处理', async () => {
@@ -1166,6 +1246,53 @@ test('分组提取走通（假 Agent）：程序抽章扫描、按章节分组�
   assert.deepEqual(tasks, ['投标模版提取']);
   assert.deepEqual(persistent, ['update:success']);
   assert.equal(single.field_count, readJson('technical-plan/flow-fields.json').fields.length);
+
+  // 分组诊断返回 guide 时：保留已完成分组，仅重跑失败分组并把诊断说明带入提示词。
+  const guidedRuns = [];
+  const diagCalls = [];
+  let failGroup2Once = true;
+  const guidedAgentService = {
+    deletePersistentTask() {},
+    async diagnoseFailure(options) {
+      diagCalls.push(options);
+      assert.equal(options.allowGuide, true);
+      assert.equal(options.toolCall.sameErrorFailures, 3);
+      assert.equal(options.toolCall.recentErrors.length, 3);
+      return {
+        action: 'guide',
+        diagnosis: { category: 'guide', cause: '第 2 组漏分类了一个候选', guidance: '补齐漏掉的候选后重新应用并确认' },
+      };
+    },
+    async runTask(payload) {
+      guidedRuns.push({ title: payload.title, prompt: payload.prompt });
+      if (payload.title.includes('第 2/2 组') && failGroup2Once) {
+        failGroup2Once = false;
+        const err = new Error('候选分类未通过：尚未分类：c_demo');
+        err.diagnosisContext = {
+          toolName: 'openxml',
+          params: { action: 'apply-template-fields' },
+          consecutiveFailures: 3,
+          sameErrorFailures: 3,
+          recentErrors: ['错误1', '错误2', '候选分类未通过：尚未分类：c_demo'],
+          workspaceDir: path.join(planDir, 'nonexistent-workspace'),
+        };
+        throw err;
+      }
+      return agentService.runTask(payload);
+    },
+  };
+  await runTemplateExtractionTask({
+    agentService: guidedAgentService,
+    aiService: aiService(4),
+    workspaceStore: store,
+    openXmlHelperService: service,
+    taskId: 'flow-guide',
+    items,
+  });
+  assert.equal(diagCalls.length, 1);
+  assert.equal(guidedRuns.filter((item) => item.title.includes('第 2/2 组')).length, 2, '第 2 组带指导重跑一次');
+  const retryGroup2 = guidedRuns.filter((item) => item.title.includes('第 2/2 组'))[1];
+  assert.match(retryGroup2.prompt, /补齐漏掉的候选后重新应用并确认/);
 });
 
 // 结构规则回归：单元格里唯一的段落整段是格式文字时，截章和整本导出都要留下这个段落（Word 要求单元格以段落结尾），书签不只剩一半。
@@ -1334,7 +1461,7 @@ test('页码引用：两种写法换成节点标记并可换回，字段值校�
 
 // 资信库企业资料补充字段：填写 Agent 的资信库输入带上有值的新字段，空值不输出。
 test('资信库输入：邮编、传真、法定代表人身份证号和上年度规模指标有值时输出，空值不输出', () => {
-  const { buildCredentialLibraryInput } = require('../electron/services/businessTemplateFillTask.cjs');
+  const { buildCredentialLibraryInput } = require('../electron/services/materialCatalog.cjs');
   const input = buildCredentialLibraryInput({
     profile: {
       companyName: '甲公司', phone: '021-1', fax: '021-2', postalCode: '200000', legalRepresentative: '张三',

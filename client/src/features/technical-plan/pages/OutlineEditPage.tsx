@@ -2,13 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, DragEvent } from 'react';
 import { trackConfigUsage } from '../../../shared/analytics/analytics';
 import { AppDialog, MarkdownEditor, ProgressBar, useToast } from '../../../shared/ui';
-import type { BackgroundTaskState, OutlineSelectionItem, SaveOutlineRequest, SaveOutlineSelectionRequest } from '../types';
+import type { BackgroundTaskState, SaveOutlineRequest } from '../types';
 import { OUTLINE_CONTENT_MODE_LABELS, OUTLINE_RULE_BASIS_LABELS } from '../../../shared/types';
 import type { TechnicalPlanOutlineData as OutlineData, OutlineExpansionMode, TechnicalPlanOutlineItem as OutlineItem, OutlineMode, OutlineWordControlOptions } from '../../../shared/types';
 import type { ExportFormatConfig } from '../../../shared/types/exportFormat';
 import { DEFAULT_EXPORT_FORMAT } from '../../../shared/types/exportFormat';
 import { formatOutlineTitle, numberTechnicalPlanOutline } from '../../../shared/utils/outlineNumbering';
-import OutlineSelectionDialog from '../components/OutlineSelectionDialog';
 
 interface OutlineEditPageProps {
   stepNumber: string;
@@ -25,11 +24,13 @@ interface OutlineEditPageProps {
   task?: BackgroundTaskState;
   contentTaskStatus?: BackgroundTaskState['status'];
   aiAdjustmentRunning?: boolean;
+  /** 已启用投标文件 AI 调整：只允许排序，其余目录修改通过 AI 调整完成。 */
+  documentAdjustmentEnabled?: boolean;
   templateExtractionTask?: BackgroundTaskState;
+  classificationTask?: BackgroundTaskState;
   /** 正文页单独“重新编制”规则和页码的任务；运行时锁定目录，避免清掉正在编制的结果。 */
   rulePageCompileTask?: BackgroundTaskState;
   onOutlineSaved: (request: SaveOutlineRequest) => Promise<void>;
-  onOutlineSelectionSaved: (request: SaveOutlineSelectionRequest) => Promise<void>;
   onSortGuardChange?: (guard: OutlineSortGuard | null) => void;
 }
 
@@ -88,13 +89,12 @@ function contentModeLabel(item: OutlineItem) {
   return item.content_mode === 'rule-page' && item.rule_basis ? `${label}·${OUTLINE_RULE_BASIS_LABELS[item.rule_basis]}` : label;
 }
 
-// 父节点不保存处理模式，叶子保留已经明确选择的处理模式。
+// 父节点不保存分类，叶子保留已确定的分类。
 function normalizeOutlineContentModes(items: OutlineItem[]): OutlineItem[] {
   return items.map((item) => {
     if (item.children?.length) {
       const branch = { ...item };
       delete branch.content_mode;
-      delete branch.content_mode_note;
       delete branch.rule_basis;
       return { ...branch, children: normalizeOutlineContentModes(item.children) };
     }
@@ -104,9 +104,6 @@ function normalizeOutlineContentModes(items: OutlineItem[]): OutlineItem[] {
     return {
       ...leaf,
       content_mode: contentMode,
-      ...(contentMode === 'other' && item.content_mode_note?.trim()
-        ? { content_mode_note: item.content_mode_note.trim() }
-        : { content_mode_note: undefined }),
       ...(contentMode === 'rule-page' ? {} : { rule_basis: undefined }),
     };
   });
@@ -192,7 +189,7 @@ function deleteOutlineItem(items: OutlineItem[], itemId: string): OutlineItem[] 
     return [{
       ...item,
       children: children?.length ? children : undefined,
-      ...(!children?.length && item.children?.length ? { content_mode: 'ai-generate' as const } : {}),
+      ...(!children?.length && item.children?.length ? { content_mode: 'unclassified' as const, rule_basis: undefined } : {}),
     }];
   });
 }
@@ -225,10 +222,11 @@ function OutlineEditPage({
   task,
   contentTaskStatus,
   aiAdjustmentRunning = false,
+  documentAdjustmentEnabled = false,
   templateExtractionTask,
+  classificationTask,
   rulePageCompileTask,
   onOutlineSaved,
-  onOutlineSelectionSaved,
   onSortGuardChange,
 }: OutlineEditPageProps) {
   const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
@@ -246,8 +244,6 @@ function OutlineEditPage({
   const [exportFormat, setExportFormat] = useState<ExportFormatConfig>(DEFAULT_EXPORT_FORMAT);
   const [sortDirty, setSortDirty] = useState(false);
   const [savingSort, setSavingSort] = useState(false);
-  const [selectionDialogOpen, setSelectionDialogOpen] = useState(false);
-  const [savingOutlineSelection, setSavingOutlineSelection] = useState(false);
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTargetState | null>(null);
   const logListRef = useRef<HTMLDivElement | null>(null);
@@ -259,17 +255,17 @@ function OutlineEditPage({
   const selectedItem = activeOutlineData && selectedItemId ? findOutlineItem(activeOutlineData.outline, selectedItemId) : null;
   const taskRunning = task?.status === 'running';
   const taskFailed = task?.status === 'error';
-  const outlineSelection = task?.stats?.outline_selection;
-  const hasOutlineSelection = Boolean(outlineSelection?.items?.length);
-  const awaitingOutlineSelection = Boolean(taskRunning && hasOutlineSelection && !outlineSelection?.confirmed);
   const generating = startingOutline || taskRunning;
-  // 重新提取投标模版运行时锁定目录，生成过程面板改为展示该任务。
+  // 重新提取投标模版或自动补分类运行时锁定目录，生成过程面板改为展示该任务。
   const templateExtracting = templateExtractionTask?.status === 'running' || templateExtractionTask?.status === 'pausing';
-  const progressTask = templateExtracting ? templateExtractionTask : task;
-  const panelBusy = generating || templateExtracting;
+  const classifying = classificationTask?.status === 'running' || classificationTask?.status === 'pausing';
+  const progressTask = classifying ? classificationTask : templateExtracting ? templateExtractionTask : task;
+  const panelBusy = generating || templateExtracting || classifying;
   const contentMutationLocked = contentTaskStatus === 'running' || contentTaskStatus === 'pausing' || contentTaskStatus === 'paused';
   const rulePageCompiling = ['running', 'pausing', 'paused'].includes(rulePageCompileTask?.status || '');
-  const outlineMutationLocked = generating || templateExtracting || contentMutationLocked || rulePageCompiling || savingSort || aiAdjustmentRunning;
+  // 排序只改变顺序和编号，启用 AI 调整后仍可使用；新增、编辑、删除另受启用状态锁定。
+  const outlineSortLocked = generating || templateExtracting || classifying || contentMutationLocked || rulePageCompiling || savingSort || aiAdjustmentRunning;
+  const outlineMutationLocked = outlineSortLocked || documentAdjustmentEnabled;
   const progressLogs = progressTask?.logs || [];
   const latestLog = progressLogs[progressLogs.length - 1];
   const progress = panelBusy
@@ -279,21 +275,18 @@ function OutlineEditPage({
       : outlineData || task?.status === 'success'
         ? 100
         : 0;
-  const statusText = awaitingOutlineSelection
-    ? '待确认'
-    : panelBusy
-      ? '运行中'
+  const statusText = panelBusy
+    ? '运行中'
     : taskFailed
       ? '失败'
       : outlineData
         ? '已完成'
-        : hasOutlineSelection
-          ? outlineSelection?.confirmed ? '已确认' : '待确认'
-          : '未开始';
-  const aiStatusTitle = awaitingOutlineSelection ? '等待确认一级目录' : generating ? 'AI 正在工作' : taskFailed ? '生成失败' : outlineData ? '目录已生成' : '等待生成';
-  const statusMessage = templateExtracting
-    ? latestLog || '正在重新提取投标模版'
-    : taskFailed ? task?.error || latestLog || '目录生成失败，请查看开发者日志。' : latestLog || '点击生成目录后，这里会显示目录生成、审核和修正过程。';
+        : '未开始';
+  const statusMessage = classifying
+    ? latestLog || '正在识别待分类目录节点'
+    : templateExtracting
+      ? latestLog || '正在重新提取投标模版'
+      : taskFailed ? task?.error || latestLog || '目录生成失败，请查看开发者日志。' : latestLog || '点击生成目录后，这里会显示目录生成、审核和修正过程。';
   const startedAt = progressTask?.started_at ? Date.parse(progressTask.started_at) : NaN;
   const updatedAt = progressTask?.updated_at ? Date.parse(progressTask.updated_at) : NaN;
   const effectiveStartedAt = Number.isFinite(startedAt) ? startedAt : localStartAt;
@@ -337,7 +330,7 @@ function OutlineEditPage({
   useEffect(() => {
     if (task?.status !== 'error' || !task.task_id || shownTaskErrorIdRef.current === task.task_id) return;
     shownTaskErrorIdRef.current = task.task_id;
-    showToast(task.error || '目录生成失败，请调整设置后重新生成目录', 'error');
+    showToast(task.error || '目录生成未能完成', 'error');
   }, [showToast, task?.error, task?.status, task?.task_id]);
 
   // 目录生成成功但并行的投标模版提取失败时提示一次；只提示本页面看到运行过的任务，重新进入页面不重复提示。
@@ -352,7 +345,7 @@ function OutlineEditPage({
     runningOutlineIdRef.current = null;
     const templateAgent = task?.stats?.template_agent;
     if (task?.status === 'success' && templateAgent?.status === 'error') {
-      showToast(`目录已生成，但投标模版提取失败：${templateAgent.error || '未知原因'}。请点击“下一步”重新提取投标模版`, 'error');
+      showToast(templateAgent.error ? `目录已生成，投标模版提取未能完成：${templateAgent.error}` : '目录已生成，投标模版提取未能完成', 'error');
     }
   }, [showToast, task?.status, task?.task_id, task?.stats?.template_agent]);
 
@@ -369,17 +362,9 @@ function OutlineEditPage({
     if (templateExtractionTask?.status === 'success') {
       showToast('投标模版已重新提取', 'success');
     } else if (templateExtractionTask?.status === 'error') {
-      showToast(templateExtractionTask.error || '投标模版提取失败，请点击“下一步”重新提取', 'error');
+      showToast(templateExtractionTask.error || '投标模版提取未能完成', 'error');
     }
   }, [showToast, templateExtracting, templateExtractionTask?.error, templateExtractionTask?.status, templateExtractionTask?.task_id]);
-
-  useEffect(() => {
-    if (!awaitingOutlineSelection) {
-      setSelectionDialogOpen(false);
-      return;
-    }
-    setSelectionDialogOpen(true);
-  }, [awaitingOutlineSelection, task?.task_id]);
 
   useEffect(() => {
     if (!panelBusy) {
@@ -397,7 +382,7 @@ function OutlineEditPage({
   }, [progressLogs.length]);
 
   const generateOutline = async (noTechnicalScoreMode = false) => {
-    const lockMessage = getMutationLockMessage();
+    const lockMessage = getMutationLockMessage(false);
     if (lockMessage) {
       throw new Error(lockMessage);
     }
@@ -437,31 +422,14 @@ function OutlineEditPage({
     }
   };
 
-  const confirmOutlineSelection = async (items: OutlineSelectionItem[], selectedIds: string[]) => {
-    if (!task?.task_id) return;
-    try {
-      setSavingOutlineSelection(true);
-      await onOutlineSelectionSaved({ taskId: task.task_id, items, selectedIds });
-      setSelectionDialogOpen(false);
-      showToast('已确认目录选择', 'success');
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : '保存一级目录选择失败', 'error');
-    } finally {
-      setSavingOutlineSelection(false);
-    }
-  };
-
-  // 用户修改一级目录选择时停止当前弹窗的自动确认计时。
-  const suppressOutlineSelectionAutoConfirmation = () => {
-    if (!task?.task_id) return;
-    void window.yibiao.tasks.suppressOutlineSelectionAutoConfirmation({ taskId: task.task_id }).catch(() => undefined);
-  };
-
-  const getMutationLockMessage = () => {
+  // 重新生成目录（清空正文并退出 AI 调整）和排序不受 AI 调整启用状态限制。
+  const getMutationLockMessage = (includeDocumentAdjustment = true) => {
     if (generating) return '目录生成任务正在运行，当前目录暂不可编辑';
+    if (classifying) return '正在识别待分类目录节点，当前目录暂不可编辑';
     if (templateExtracting) return '投标模版正在重新提取，当前目录暂不可编辑';
     if (contentMutationLocked) return '正文生成任务正在运行或暂停中，请结束后再调整目录';
     if (rulePageCompiling) return '规则和页码正在编制，请结束后再调整目录';
+    if (includeDocumentAdjustment && documentAdjustmentEnabled) return '已启用 AI 调整，目录修改请通过 AI 调整完成；如需手动调整，请先重置正文阶段';
     return '';
   };
 
@@ -525,7 +493,7 @@ function OutlineEditPage({
       number: String(outlineData.outline.length + 1),
       title: '新目录项',
       description: '请编辑描述',
-      content_mode: 'ai-generate',
+      content_mode: 'unclassified',
     };
     try {
       await saveOutlineChange([...outlineData.outline, newItem], 'add-root');
@@ -551,14 +519,19 @@ function OutlineEditPage({
       number: `${parent?.number}.${nextIndex}`,
       title: '新目录项',
       description: '请编辑描述',
-      content_mode: 'ai-generate',
+      content_mode: 'unclassified',
     };
 
     try {
-      await saveOutlineChange(updateOutlineItem(outlineData.outline, parentId, (item) => ({
-        ...item,
-        children: [...(item.children || []), newItem],
-      })), 'add-child', parent?.children?.length ? [] : [parentId]);
+      await saveOutlineChange(updateOutlineItem(outlineData.outline, parentId, (item) => {
+        const nextParent: OutlineItem = {
+          ...item,
+          children: [...(item.children || []), newItem],
+        };
+        delete nextParent.content_mode;
+        delete nextParent.rule_basis;
+        return nextParent;
+      }), 'add-child', parent?.children?.length ? [] : [parentId]);
       setExpandedItems((prev) => new Set(prev).add(parentId));
       setSelectedItemId(newItem.id);
       setEditingItemId(newItem.id);
@@ -616,7 +589,7 @@ function OutlineEditPage({
     if (!outlineData?.outline?.length) {
       return;
     }
-    const lockMessage = getMutationLockMessage();
+    const lockMessage = getMutationLockMessage(false);
     if (lockMessage) {
       showToast(lockMessage, 'info');
       return;
@@ -649,7 +622,7 @@ function OutlineEditPage({
       discardSorting();
       return;
     }
-    const lockMessage = getMutationLockMessage();
+    const lockMessage = getMutationLockMessage(false);
     if (lockMessage) {
       throw new Error(lockMessage);
     }
@@ -802,12 +775,7 @@ function OutlineEditPage({
           {outlineModeRequiresRegeneration && <p>生成范围已改变，当前目录仍为原生成结果，请重新生成目录使新范围生效。</p>}
         </div>
         <div className="outline-command-actions">
-          {awaitingOutlineSelection && (
-            <button type="button" className="secondary-action" onClick={() => setSelectionDialogOpen(true)}>
-              确认一级目录
-            </button>
-          )}
-          <button type="button" className="primary-action" onClick={() => void generateOutline()} disabled={generating || templateExtracting || sorting || contentMutationLocked || rulePageCompiling || !projectOverview || !bidAnalysisReady}>
+          <button type="button" className="primary-action" onClick={() => void generateOutline()} disabled={generating || templateExtracting || classifying || sorting || contentMutationLocked || rulePageCompiling || !projectOverview || !bidAnalysisReady}>
             {generating ? 'AI 正在生成目录' : outlineData ? '重新生成目录' : '生成目录'}
           </button>
         </div>
@@ -869,7 +837,7 @@ function OutlineEditPage({
                 </button>
                 )}
                 {outlineData && (
-                  <button type="button" onClick={startSorting} disabled={outlineMutationLocked || !outlineData?.outline?.length}>目录排序</button>
+                  <button type="button" onClick={startSorting} disabled={outlineSortLocked || !outlineData?.outline?.length}>目录排序</button>
                 )}
                 <button type="button" onClick={expandAllItems} disabled={!activeOutlineData?.outline?.length}>全部展开</button>
                 <button type="button" onClick={collapseAllItems} disabled={!activeOutlineData?.outline?.length}>全部折叠</button>
@@ -883,10 +851,8 @@ function OutlineEditPage({
             </div>
           ) : (
             <div className="markdown-empty-state outline-empty-state">
-              <strong>{awaitingOutlineSelection ? '一级目录已生成' : '尚未生成目录'}</strong>
-              <p>{awaitingOutlineSelection
-                ? '请查看并确认需要继续使用的一级目录。'
-                : taskFailed ? '上次目录生成未完成，请重新生成目录。' : '先完成招标文件解析，再生成技术方案目录。'}</p>
+              <strong>尚未生成目录</strong>
+              <p>{taskFailed ? '上次目录生成未完成，请重新生成目录。' : '先完成招标文件解析，再生成投标文件目录。'}</p>
             </div>
           )}
         </section>
@@ -899,16 +865,20 @@ function OutlineEditPage({
           </div>
           {selectedItem ? (
             <div className="outline-detail-body">
-              {(generating || templateExtracting || contentMutationLocked || rulePageCompiling || sorting) && (
+              {(generating || templateExtracting || classifying || contentMutationLocked || rulePageCompiling || sorting || documentAdjustmentEnabled) && (
                 <div className="outline-detail-lock">
                   {sorting
                     ? '目录排序中，当前目录暂不可编辑。'
+                    : classifying
+                      ? '正在自动识别待分类目录节点，当前目录暂不可编辑。'
                     : templateExtracting
                       ? '投标模版正在重新提取，当前目录暂不可编辑。'
                     : contentMutationLocked
                       ? '正文生成任务正在运行或暂停中，当前目录暂不可编辑。'
                     : rulePageCompiling
                       ? '规则和页码正在编制，当前目录暂不可编辑。'
+                    : documentAdjustmentEnabled && !generating
+                      ? '已启用 AI 调整：目录的新增、编辑和删除请通过 AI 调整完成，排序仍可使用；如需手动调整，请先重置正文阶段。'
                       : '目录生成任务正在运行，当前目录暂不可编辑，避免覆盖后台生成结果。'}
                 </div>
               )}
@@ -941,9 +911,6 @@ function OutlineEditPage({
                   {!selectedItem.children?.length && selectedItem.content_mode && (
                     <span className={`outline-content-mode-badge is-${selectedItem.content_mode}`}>{contentModeLabel(selectedItem)}</span>
                   )}
-                  {!selectedItem.children?.length && selectedItem.content_mode === 'other' && selectedItem.content_mode_note && (
-                    <small>{selectedItem.content_mode_note}</small>
-                  )}
                   {selectedItem.source_requirement_title && (
                     <small>{hasOriginalPlan && outlineExpansionMode === 'original-only' ? '来源原方案目录' : '来源响应文件目录'}：{selectedItem.source_requirement_title}</small>
                   )}
@@ -963,17 +930,6 @@ function OutlineEditPage({
           )}
         </aside>
       </section>
-
-      {outlineSelection && (
-        <OutlineSelectionDialog
-          open={selectionDialogOpen}
-          selection={outlineSelection}
-          saving={savingOutlineSelection}
-          onDismiss={() => setSelectionDialogOpen(false)}
-          onInteraction={suppressOutlineSelectionAutoConfirmation}
-          onConfirm={(items, selectedIds) => { void confirmOutlineSelection(items, selectedIds); }}
-        />
-      )}
 
       <AppDialog
         open={noScoreConfirmationOpen}

@@ -1,9 +1,9 @@
 import * as Dialog from '@radix-ui/react-dialog';
 import * as Popover from '@radix-ui/react-popover';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { trackConfigUsage } from '../../../shared/analytics/analytics';
 import { AppDialog, ProgressBar, useToast } from '../../../shared/ui';
-import { OUTLINE_CONTENT_MODE_LABELS } from '../../../shared/types';
+import { isHtmlBodyContentMode, OUTLINE_CONTENT_MODE_LABELS } from '../../../shared/types';
 import type { ClientConfig, OutlineContentMode, TechnicalPlanOutlineData as OutlineData, TechnicalPlanOutlineItem as OutlineItem, OutlineWordControlOptions } from '../../../shared/types';
 import type { BackgroundTaskState, BusinessFillReview, BusinessTemplateFillState, BusinessFillReviewSubmission, ContentGenerationOptions, ContentGenerationRuntimeState, ContentGenerationSectionStatus, ContentGenerationSections, RulePageState } from '../types';
 import BusinessFillReviewDialog from '../components/BusinessFillReviewDialog';
@@ -17,10 +17,16 @@ import { getDefaultImageLayoutShares, type ImageLayoutKey } from '../../../../el
 interface ContentEditPageProps {
   stepNumber: string;
   hasOriginalPlan: boolean;
+  hasPricedBoq?: boolean;
+  pricedBoqSourceKind?: 'pdf' | 'docx';
   originalPlanContentHash?: string;
   outlineWordControlSnapshot?: OutlineWordControlOptions;
   outlineData: OutlineData | null;
   task?: BackgroundTaskState;
+  adjustmentTask?: BackgroundTaskState;
+  /** 已启用投标文件 AI 调整：小节修改交给调整任务，主按钮只做全文重新生成。 */
+  documentAdjustmentEnabled?: boolean;
+  documentExporting?: boolean;
   rulePageCompileTask?: BackgroundTaskState;
   contentGenerationRuntime?: ContentGenerationRuntimeState;
   contentGenerationOptions?: ContentGenerationOptions;
@@ -34,7 +40,7 @@ interface ContentEditPageProps {
   onBusinessFillReviewSave: (submission: BusinessFillReviewSubmission) => Promise<void>;
 }
 
-type TreeStatus = ContentGenerationSectionStatus | 'partial' | 'planning' | 'pending';
+type TreeStatus = ContentGenerationSectionStatus | 'partial' | 'planning' | 'pending' | 'export';
 
 interface OutlineNodeMeta {
   status: TreeStatus;
@@ -43,6 +49,8 @@ interface OutlineNodeMeta {
 }
 
 type ContentGenerationAction = 'start' | 'continue' | 'regenerate' | 'regenerate_section';
+
+const OUTLINE_SPLITTER_WIDTH = 8;
 
 // 布局开关只上报当前配图比例档位可用的布局，档位份额为 0 的布局不计入统计。
 function buildImageLayoutUsage(options: ContentGenerationOptions) {
@@ -64,30 +72,32 @@ const statusLabels: Record<TreeStatus, string> = {
   partial: '部分生成',
   planning: '编排中',
   pending: '待处理',
+  export: '导出生成',
 };
 
-const pendingModeDescriptions: Record<Exclude<OutlineContentMode, 'ai-generate'>, string> = {
+const pendingModeDescriptions: Record<Exclude<OutlineContentMode, 'ai-generate' | 'engineering-appendix' | 'priced-boq'>, string> = {
   'template-fill': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件格式补充。',
   'rule-page': '商务模版中没有该小节的章节（如招标文件为 PDF），导出时保留“待填写”提示，请导出后按招标文件要求逐项编制并填写页码。',
   'directory-generate': '导出时根据实际页码自动生成目录。',
   'manual-fill': '该小节已标记为人工填写，请在导出后补充内容。',
-  other: '该小节采用其他处理模式，暂不进入 AI 正文生成流程。',
+  unclassified: '该小节尚未完成分类，请返回目录页点击“下一步”完成自动分类。',
 };
 
 function collectLeafItems(items: OutlineItem[]): OutlineItem[] {
   return items.flatMap((item) => item.children?.length ? collectLeafItems(item.children) : [item]);
 }
 
-function findItem(items: OutlineItem[], id: string): OutlineItem | null {
+// 查找从目录根节点到目标节点的路径。
+function findItemPath(items: OutlineItem[], id: string): OutlineItem[] | null {
   for (const item of items) {
     if (item.id === id) {
-      return item;
+      return [item];
     }
 
     if (item.children?.length) {
-      const found = findItem(item.children, id);
-      if (found) {
-        return found;
+      const path = findItemPath(item.children, id);
+      if (path) {
+        return [item, ...path];
       }
     }
   }
@@ -102,10 +112,10 @@ function getLeafContent(item: OutlineItem, sections: ContentGenerationSections) 
     : item.content || '';
 }
 
-// 非 AI 小节没有正文，状态由商务模版章节决定（见 buildOutlineMeta）；目录在导出时自动生成，不算待处理。
+// 非 HTML 正文小节由商务模版章节决定状态（见 buildOutlineMeta）；目录在导出时自动生成，标记为独立导出态且不算待处理。
 function getLeafStatus(item: OutlineItem, sections: ContentGenerationSections): TreeStatus {
-  if (item.content_mode === 'directory-generate') return 'success';
-  if (item.content_mode !== 'ai-generate') return 'pending';
+  if (item.content_mode === 'directory-generate') return 'export';
+  if (!isHtmlBodyContentMode(item.content_mode)) return 'pending';
   const section = sections[item.id];
   if (section?.status) {
     return section.status;
@@ -124,7 +134,10 @@ function getTreeStatus(item: OutlineItem, sections: ContentGenerationSections): 
   if (childStatuses.some((status) => status === 'running')) {
     return 'running';
   }
-  if (childStatuses.every((status) => status === 'success')) {
+  if (childStatuses.every((status) => status === 'export')) {
+    return 'export';
+  }
+  if (childStatuses.every((status) => status === 'success' || status === 'export')) {
     return 'success';
   }
   if (childStatuses.every((status) => status === 'pending')) {
@@ -142,7 +155,8 @@ function getTreeStatus(item: OutlineItem, sections: ContentGenerationSections): 
 
 function getParentStatus(childStatuses: TreeStatus[]): TreeStatus {
   if (childStatuses.some((status) => status === 'running')) return 'running';
-  if (childStatuses.every((status) => status === 'success')) return 'success';
+  if (childStatuses.every((status) => status === 'export')) return 'export';
+  if (childStatuses.every((status) => status === 'success' || status === 'export')) return 'success';
   if (childStatuses.every((status) => status === 'pending')) return 'pending';
   if (childStatuses.some((status) => status === 'error')) return 'error';
   if (childStatuses.some((status) => status === 'success' || status === 'partial' || status === 'pending')) return 'partial';
@@ -150,10 +164,49 @@ function getParentStatus(childStatuses: TreeStatus[]): TreeStatus {
   return 'idle';
 }
 
+// 按整本导出规则展开总目录预览条目（自动跳过一级目录小节之前的封面等前置页并同步顺延章节号）。
+function buildTocPreviewEntries(items: OutlineItem[], headings: ExportFormatConfig['headings']) {
+  const flat: Array<{ item: OutlineItem; level: number }> = [];
+  const walk = (nodes: OutlineItem[], level: number) => {
+    for (const node of nodes) {
+      flat.push({ item: node, level });
+      if (node.children?.length) walk(node.children, level + 1);
+    }
+  };
+  walk(items, 1);
+
+  const firstToc = flat.find(({ item }) => !item.children?.length && item.content_mode === 'directory-generate')?.item;
+  const tocId = firstToc?.id;
+  const tocTopIndex = tocId ? flat.findIndex(({ item, level }) => level === 1 && item.id === tocId) : -1;
+  const frontCount = tocTopIndex >= 0
+    ? flat.slice(0, tocTopIndex + 1).filter(({ level }) => level === 1).length
+    : 0;
+
+  return flat
+    .map((entry, index) => ({ ...entry, index }))
+    .filter(({ item, index }) => index > tocTopIndex && item.id !== tocId)
+    .map(({ item, level }) => {
+      let exportNumber = item.number || '';
+      if (frontCount > 0 && exportNumber) {
+        const [first, ...rest] = exportNumber.split('.');
+        const shifted = Number(first) - frontCount;
+        exportNumber = shifted > 0 ? [shifted, ...rest].join('.') : exportNumber;
+      }
+      const displayTitle = formatOutlineTitle(exportNumber, item.title, headings[Math.min(level - 1, 5)]);
+      return {
+        id: item.id,
+        item,
+        level,
+        displayTitle,
+      };
+    });
+}
+
 // 商务模版整份一起填写，各章节共用填写状态；标签与页头“商务模版”一致。
 function getBusinessFillPhaseLabel(businessFill: BusinessTemplateFillState | undefined, { paused, taskInFlight }: { paused: boolean; taskInFlight: boolean }) {
   if (!businessFill) return '待填写';
   if (businessFill.phase === 'completed') return '已完成';
+  if (businessFill.status === 'skipped_missing_fact') return '未执行';
   if (businessFill.status === 'error') return '填写失败';
   if (businessFill.status === 'paused' || (paused && businessFill.status === 'running')) return '已暂停';
   if (businessFill.status === 'interrupted' || !taskInFlight) return '已中断';
@@ -194,16 +247,26 @@ function buildOutlineMeta(
   businessTreeStatus: TreeStatus = 'pending',
   ruleChapterIds: Set<string> = new Set(),
   ruleTreeStatus: TreeStatus = 'pending',
+  runningHtmlNodeIds: Set<string> = new Set(),
+  previewReadySectionIds: Set<string> = new Set(),
+  taskInFlight = false,
 ) {
   const meta = new Map<string, OutlineNodeMeta>();
 
   function visit(item: OutlineItem): OutlineNodeMeta {
     if (!item.children?.length) {
+      const htmlBody = isHtmlBodyContentMode(item.content_mode);
       const ai = item.content_mode === 'ai-generate';
       const baseStatus = ruleChapterIds.has(item.id) ? ruleTreeStatus
-        : ai || !businessChapterIds.has(item.id) ? getLeafStatus(item, sections) : businessTreeStatus;
-      const status: TreeStatus = planning && ai && baseStatus === 'idle' ? 'planning' : baseStatus;
-      const words = ai ? sectionWords[item.id] || 0 : 0;
+        : htmlBody || !businessChapterIds.has(item.id) ? getLeafStatus(item, sections) : businessTreeStatus;
+      const words = htmlBody ? sectionWords[item.id] || 0 : 0;
+      const hasDraft = htmlBody && (previewReadySectionIds.has(item.id) || words > 0);
+      let status: TreeStatus = baseStatus;
+      if (htmlBody && baseStatus === 'idle') {
+        if (planning && ai) status = 'planning';
+        else if (taskInFlight && (runningHtmlNodeIds.has(item.id) || hasDraft)) status = 'running';
+        else if (hasDraft) status = 'partial';
+      }
       const nodeMeta: OutlineNodeMeta = { status, leafCount: 1, words };
       meta.set(item.id, nodeMeta);
       return nodeMeta;
@@ -226,12 +289,17 @@ function buildOutlineMeta(
 function ContentEditPage({
   stepNumber,
   hasOriginalPlan,
+  hasPricedBoq = false,
+  pricedBoqSourceKind,
   originalPlanContentHash,
   outlineWordControlSnapshot,
   outlineData,
   task,
   rulePageCompileTask,
   contentGenerationRuntime,
+  adjustmentTask,
+  documentAdjustmentEnabled = false,
+  documentExporting = false,
   contentGenerationOptions,
   exportTemplateId,
   sections,
@@ -243,9 +311,34 @@ function ContentEditPage({
   onBusinessFillReviewSave,
 }: ContentEditPageProps) {
   const { showToast } = useToast();
-  const allLeaves = useMemo(() => outlineData?.outline ? collectLeafItems(outlineData.outline) : [], [outlineData]);
-  const leaves = useMemo(() => allLeaves.filter((item) => item.content_mode === 'ai-generate'), [allLeaves]);
+  const outline = outlineData?.outline;
+  const allLeaves = useMemo(() => outline ? collectLeafItems(outline) : [], [outline]);
+  const leaves = useMemo(() => allLeaves.filter((item) => isHtmlBodyContentMode(item.content_mode)), [allLeaves]);
+  const aiLeafCount = useMemo(() => allLeaves.filter((item) => item.content_mode === 'ai-generate').length, [allLeaves]);
   const [selectedItemId, setSelectedItemId] = useState('');
+  const [collapsedOutlineIds, setCollapsedOutlineIds] = useState(() => new Set<string>());
+  const workspaceRef = useRef<HTMLElement>(null);
+  const [workspaceWidth, setWorkspaceWidth] = useState<number>();
+  const [outlineWidth, setOutlineWidth] = useState(360);
+  const outlineDragStart = useRef({ x: 0, width: 0 });
+  const hasOutline = Boolean(outline?.length);
+  const maxOutlineWidth = workspaceWidth === undefined ? 560 : Math.min(560, Math.floor((workspaceWidth - OUTLINE_SPLITTER_WIDTH) / 2));
+  const minOutlineWidth = Math.min(280, maxOutlineWidth);
+  // 显示宽度、指针和键盘共用边界，右侧预览至少保留一半可用宽度。
+  const clampOutlineWidth = (width: number) => Math.min(maxOutlineWidth, Math.max(minOutlineWidth, width));
+  const visibleOutlineWidth = clampOutlineWidth(outlineWidth);
+
+  // 主导航收展或窗口变窄时，按正文工作区的实际尺寸重新限宽。
+  useLayoutEffect(() => {
+    if (!hasOutline) return;
+    const workspace = workspaceRef.current!;
+    const measure = () => setWorkspaceWidth(workspace.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(workspace);
+    return () => observer.disconnect();
+  }, [hasOutline]);
+
   const [wordPreviewRequest, setWordPreviewRequest] = useState<{ sectionId: string; context: object; version: number }>();
   const [confirmRegenerateItem, setConfirmRegenerateItem] = useState<OutlineItem | null>(null);
   const [requirementItem, setRequirementItem] = useState<OutlineItem | null>(null);
@@ -270,12 +363,33 @@ function ContentEditPage({
   const [businessReview, setBusinessReview] = useState<BusinessFillReview | null>(null);
   const [businessReviewSaving, setBusinessReviewSaving] = useState(false);
   const firstLeafId = allLeaves[0]?.id || '';
-  const selectedItem = outlineData?.outline && selectedItemId ? findItem(outlineData.outline, selectedItemId) : null;
+  const selectedItem = useMemo(() => outline && selectedItemId ? findItemPath(outline, selectedItemId)?.at(-1) ?? null : null, [outline, selectedItemId]);
+  // 定位到目录项时展开它的上级；手动折叠不经过这里。
+  const selectOutlineItemById = useCallback((id: string) => {
+    setSelectedItemId(id);
+    setCollapsedOutlineIds((previous) => {
+      if (!previous.size) return previous;
+      const next = new Set(previous);
+      findItemPath(outline!, id)?.slice(0, -1).forEach((item) => next.delete(item.id));
+      return next.size === previous.size ? previous : next;
+    });
+  }, [outline]);
   const selectedIsLeaf = Boolean(selectedItem && !selectedItem.children?.length);
-  const selectedIsWord = selectedIsLeaf && selectedItem?.content_mode === 'ai-generate';
+  const selectedIsWord = selectedIsLeaf && isHtmlBodyContentMode(selectedItem?.content_mode);
+  const selectedIsDirectory = selectedIsLeaf && selectedItem?.content_mode === 'directory-generate';
+  const tocPreviewEntries = useMemo(
+    () => (selectedIsDirectory && outline ? buildTocPreviewEntries(outline, exportFormat.headings) : []),
+    [selectedIsDirectory, outline, exportFormat.headings],
+  );
   // 清空、目录变化或新任务使旧预览失效；扫描和正式转换进度不触发临时转换。
-  const hasContentTask = Boolean(task || contentGenerationRuntime?.html_output);
-  const wordContentContext = useMemo(() => ({}), [outlineData, hasContentTask, task?.task_id]);
+  const hasContentTask = Boolean(
+    task
+    || contentGenerationRuntime?.html_output
+    || Object.keys(contentGenerationRuntime?.section_words || {}).length
+    || contentGenerationRuntime?.tasks?.length,
+  );
+  const wordContentContext = useMemo(() => ({}), [outlineData, hasContentTask, task?.task_id,
+    contentGenerationRuntime?.content_revision, adjustmentTask?.task_id, adjustmentTask?.status]);
   const running = task?.status === 'running';
   const pausing = task?.status === 'pausing' || pausePending;
   const paused = task?.status === 'paused';
@@ -288,7 +402,9 @@ function ContentEditPage({
     const timer = window.setInterval(() => setProgressNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [taskInFlight]);
-  const taskBlocksGeneration = taskInFlight || paused || sectionSubmitting || generationSubmitting;
+  const documentAdjusting = adjustmentTask?.status === 'running' || adjustmentTask?.status === 'pausing';
+  const documentWriteBusy = documentAdjusting || documentExporting;
+  const taskBlocksGeneration = taskInFlight || paused || sectionSubmitting || generationSubmitting || documentWriteBusy;
   const contentStats = task?.stats?.content;
   const previewReadySectionIds = useMemo(() => new Set(contentStats?.preview_ready_section_ids || []), [contentStats?.preview_ready_section_ids]);
   const originalRestoration = hasOriginalPlan && typeof contentStats?.original_restoration?.total_words === 'number' && contentStats.original_restoration.source_hash === originalPlanContentHash
@@ -321,9 +437,32 @@ function ContentEditPage({
     .map((item) => item.id)), [allLeaves, businessChapterIds]);
   const rulePageLabel = getRulePageLabel(rulePage, { paused, inFlight: rulePageInFlight });
   const ruleTreeStatus = getRulePageTreeStatus(rulePage, rulePageInFlight);
+  const runningHtmlNodeIds = useMemo(() => new Set(
+    (contentGenerationRuntime?.tasks || [])
+      .filter((t) => t.status === 'running' && (t.outputKind === 'section-html' || t.kind === 'fixed-flow'))
+      .flatMap((t) => t.targetNodeIds || []),
+  ), [contentGenerationRuntime?.tasks]);
+  const canPreviewHtmlLeaf = useCallback((item: OutlineItem | null | undefined) => {
+    if (!item || item.children?.length || !isHtmlBodyContentMode(item.content_mode)) return false;
+    if (item.content_mode === 'priced-boq' && hasPricedBoq && pricedBoqSourceKind === 'docx') return true;
+    const leafStatus = getLeafStatus(item, sections);
+    return leafStatus === 'success' || previewReadySectionIds.has(item.id) || (sectionWords?.[item.id] || 0) > 0;
+  }, [hasPricedBoq, previewReadySectionIds, pricedBoqSourceKind, sectionWords, sections]);
   const outlineMeta = useMemo(() => outlineData?.outline
-    ? buildOutlineMeta(outlineData.outline, sections, planning, sectionWords, businessChapterIds, businessTreeStatus, ruleChapterIds, ruleTreeStatus)
-    : new Map<string, OutlineNodeMeta>(), [outlineData, planning, sections, sectionWords, businessChapterIds, businessTreeStatus, ruleChapterIds, ruleTreeStatus]);
+    ? buildOutlineMeta(
+        outlineData.outline,
+        sections,
+        planning,
+        sectionWords,
+        businessChapterIds,
+        businessTreeStatus,
+        ruleChapterIds,
+        ruleTreeStatus,
+        runningHtmlNodeIds,
+        previewReadySectionIds,
+        taskInFlight,
+      )
+    : new Map<string, OutlineNodeMeta>(), [outlineData, planning, sections, sectionWords, businessChapterIds, businessTreeStatus, ruleChapterIds, ruleTreeStatus, runningHtmlNodeIds, previewReadySectionIds, taskInFlight]);
   const contentSummary = useMemo(() => leaves.reduce((summary, item) => {
     const status = getLeafStatus(item, sections);
     return {
@@ -333,14 +472,14 @@ function ContentEditPage({
     };
   }, { completedCount: 0, failedCount: 0, totalWords: 0 }), [leaves, outlineMeta, sections]);
   const { completedCount, failedCount, totalWords } = contentSummary;
-  // 待处理只统计没有商务模版章节的非 AI 小节，有章节的按商务填写状态显示；目录在导出时自动生成，不计入。
+  // 待处理只统计没有商务模版章节的非 HTML 正文小节，有章节的按商务填写状态显示；目录在导出时自动生成，不计入。
   const modeCounts = allLeaves.reduce<Record<OutlineContentMode, number>>((counts, item) => {
-    if (item.content_mode && !(item.content_mode !== 'ai-generate' && businessChapterIds.has(item.id))) counts[item.content_mode] += 1;
+    if (item.content_mode && !(!isHtmlBodyContentMode(item.content_mode) && businessChapterIds.has(item.id))) counts[item.content_mode] += 1;
     return counts;
-  }, { 'ai-generate': 0, 'template-fill': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, other: 0 });
-  const pendingCount = modeCounts['template-fill'] + modeCounts['rule-page'] + modeCounts['manual-fill'] + modeCounts.other;
+  }, { 'ai-generate': 0, 'template-fill': 0, 'priced-boq': 0, 'engineering-appendix': 0, 'rule-page': 0, 'directory-generate': 0, 'manual-fill': 0, unclassified: 0 });
+  const pendingCount = modeCounts['template-fill'] + modeCounts['rule-page'] + modeCounts['manual-fill'];
   const progress = leaves.length ? Math.round((completedCount / leaves.length) * 100) : 0;
-  const planningTotal = contentStats?.planning_total || leaves.length;
+  const planningTotal = contentStats?.planning_total || aiLeafCount;
   const planningCompleted = contentStats?.planning_completed || 0;
   const planningProgress = planningTotal ? Math.round((planningCompleted / planningTotal) * 100) : 0;
   const minimumWords = contentStats?.minimum_words ?? outlineWordControlSnapshot?.minimumWords ?? 0;
@@ -348,16 +487,14 @@ function ContentEditPage({
   const currentWords = contentStats?.current_words ?? totalWords;
   const retryingTableCleanup = taskFailed && contentStats?.phase === 'table-cleaning';
   const retryingLayoutCheck = taskFailed && contentStats?.phase === 'layout-checking';
-  const exportRepairing = contentStats?.phase === 'export-repair';
-  const retryingExportRepair = taskFailed && exportRepairing;
-  const exportRepairCompleted = task?.status === 'success' && exportRepairing;
   const retryingWordConversion = taskFailed && ['sections-completed', 'word-converting'].includes(contentStats?.phase || '');
   const retryingConsistency = taskFailed && contentStats?.phase === 'auditing';
-  const retryingSectionModification = taskFailed && Boolean(contentGenerationRuntime?.target_item_id) && contentStats?.phase === 'generating';
-  const retryingBodyGeneration = taskFailed && !contentGenerationRuntime?.target_item_id && contentStats?.phase === 'generating';
+  const retryingSectionModification = taskFailed && (contentGenerationRuntime?.mode === 'single-section' || Boolean(contentGenerationRuntime?.target_item_id)) && ['generating', 'specialized-generating'].includes(contentStats?.phase || '');
+  const retryingBodyGeneration = taskFailed && contentGenerationRuntime?.mode !== 'single-section' && !contentGenerationRuntime?.target_item_id && ['generating', 'specialized-generating'].includes(contentStats?.phase || '');
+  const retryingPlannedTasks = taskFailed && Boolean(contentGenerationRuntime?.tasks?.some((item) => (item.status === 'error' || item.status === 'skipped_missing_fact') && item.ruleId !== 'rule-page'));
   const selectedIsRuleChapter = Boolean(selectedItem && ruleChapterIds.has(selectedItem.id));
   // 规则和页码尚未编制完成时不预览，显示编制状态。
-  const selectedIsBusinessWord = Boolean(selectedItem && selectedIsLeaf && selectedItem.content_mode !== 'ai-generate' && businessChapterIds.has(selectedItem.id)
+  const selectedIsBusinessWord = Boolean(selectedItem && selectedIsLeaf && !isHtmlBodyContentMode(selectedItem.content_mode) && businessChapterIds.has(selectedItem.id)
     && (!selectedIsRuleChapter || rulePage?.phase === 'completed'));
   // 结果文档重新回填（商务回填完成、编辑保存、规则和页码编制完成）或目录、章节变化时撤下旧的商务预览。
   const businessDocumentVersion = businessFill?.phase === 'completed' ? businessFill.updated_at : businessFill?.phase;
@@ -373,12 +510,22 @@ function ContentEditPage({
       showToast(error instanceof Error ? error.message : '重新编制失败', 'error');
     }
   };
+  const selectedCanPreviewHtmlWord = selectedIsWord && canPreviewHtmlLeaf(selectedItem);
   const selectedWordContext = selectedIsBusinessWord ? businessWordContext : wordContentContext;
   const wordRequestVersion = wordPreviewRequest?.sectionId === selectedItemId && wordPreviewRequest.context === selectedWordContext
     ? wordPreviewRequest.version : 0;
+
+  useEffect(() => {
+    if (!selectedItemId || wordRequestVersion > 0) return;
+    if (selectedCanPreviewHtmlWord) {
+      setWordPreviewRequest((previous) => ({ sectionId: selectedItemId, context: wordContentContext, version: (previous?.version || 0) + 1 }));
+    } else if (selectedIsBusinessWord) {
+      setWordPreviewRequest((previous) => ({ sectionId: selectedItemId, context: businessWordContext, version: (previous?.version || 0) + 1 }));
+    }
+  }, [businessWordContext, selectedCanPreviewHtmlWord, selectedIsBusinessWord, selectedItemId, wordContentContext, wordRequestVersion]);
   const businessOnly = !leaves.length && bidTemplateExists;
   const businessFillPending = bidTemplateExists && businessFill?.phase !== 'completed';
-  const retryingBusinessFill = taskFailed && businessFill?.status === 'error';
+  const retryingBusinessFill = taskFailed && (businessFill?.status === 'error' || businessFill?.status === 'skipped_missing_fact');
   const businessCompleted = businessOnly && task?.status === 'success' && businessFill?.phase === 'completed';
   const businessFillSummary = businessFill?.phase === 'completed'
     ? `已填 ${businessFill.filled_count} 项，人工 ${businessFill.manual_count} 项，无法确定 ${businessFill.unresolved.length} 项`
@@ -392,7 +539,7 @@ function ContentEditPage({
     ? `失败原因：${businessFill.error || '未知错误'}`
     : businessFill?.phase === 'completed' && businessFill.unresolved.length
       ? `无法确定的字段：\n${businessFill.unresolved.map((item) => `${item.label}：${item.reason}`).join('\n')}`
-      : `商务模版的 AI 字段和附件由副 Agent 结合资信库、招标文件${leaves.length ? '和全局事实' : ''}填写，确认后回填 Word；签字和盖章保留人工处理。`;
+      : `商务模版的 AI 字段和附件由副 Agent 结合资信库、招标文件和全局事实填写，确认后回填 Word；签字和盖章保留人工处理。`;
   const latestTaskLog = task?.logs?.[task.logs.length - 1] || '';
   const taskErrorMessage = task?.error || latestTaskLog || '正文生成任务失败';
   // 单轮审计：先并发核对各小节事实，再由主 Agent 跨节比对并统一修复。
@@ -423,11 +570,9 @@ function ContentEditPage({
     ? '小节修改完成，Word 已更新。'
     : `正文生成全部完成：共 ${currentProgressDetail?.total || 0} 个小节，实际 ${contentStats?.generated_html_words || 0} 字${completedImageCount ? `，新增配图 ${completedImageCount} 张` : ''}，Word 已全部生成。`;
   const displayProgress = htmlOutputProgress ? task?.progress || 0 : currentProgressDetail ? currentProgressDetail.phase_progress : planning ? planningProgress : contentCorrecting ? contentCorrectionProgress : progress;
-  const displayProgressLabel = exportRepairCompleted ? '导出修复结束' : contentCompleted ? completedLabel : currentProgressDetail ? currentProgressDetail.phase_label : planning ? '编排统计' : restoring ? '原方案还原' : contentCorrecting ? '内容矫正' : '生成统计';
+  const displayProgressLabel = contentCompleted ? completedLabel : currentProgressDetail ? currentProgressDetail.phase_label : planning ? '编排统计' : restoring ? '原方案还原' : contentCorrecting ? '内容矫正' : '生成统计';
   // 编辑类步骤按累计完成数展示，不以随分批派发增长的已派发数作分母。
-  const displayProgressCount = exportRepairing
-    ? exportRepairCompleted ? '已结束' : taskFailed ? '失败' : paused ? '已暂停' : '处理中'
-    : currentProgressDetail?.cumulative && currentProgressDetail.unit
+  const displayProgressCount = currentProgressDetail?.cumulative && currentProgressDetail.unit
     ? `已完成 ${currentProgressDetail.completed} ${currentProgressDetail.unit}${currentProgressDetail.failed ? `，失败 ${currentProgressDetail.failed} ${currentProgressDetail.unit}` : ''}`
     : currentProgressDetail?.unit
     ? `${currentProgressDetail.completed}/${currentProgressDetail.total}${currentProgressDetail.unit}`
@@ -440,8 +585,8 @@ function ContentEditPage({
     : contentCorrecting
       ? contentCorrectionCount
           : `${completedCount}/${leaves.length}`;
-  const progressPhaseLabel = exportRepairCompleted ? '导出修复结束' : contentCompleted ? completedLabel : currentProgressDetail ? currentProgressDetail.phase_label : planning ? '正文编排' : restoring ? '原方案还原' : contentCorrecting ? '内容矫正' : '正文生成';
-  const progressTone = planning || contentCompleted || exportRepairCompleted
+  const progressPhaseLabel = contentCompleted ? completedLabel : currentProgressDetail ? currentProgressDetail.phase_label : planning ? '正文编排' : restoring ? '原方案还原' : contentCorrecting ? '内容矫正' : '正文生成';
+  const progressTone = planning || contentCompleted
     ? 'success'
     : contentCorrecting
       ? 'sky'
@@ -464,19 +609,14 @@ function ContentEditPage({
     ? `${progressPhaseLabel}阶段已完成。可继续下一阶段，或从正文编排重新执行全部阶段。`
     : taskFailed
     ? taskErrorMessage
-    : exportRepairing
-    ? exportRepairCompleted ? '导出修复已结束，请重新点击导出。'
-      : paused ? '导出修复已暂停，继续时沿用原正文会话。'
-      : pausing ? '正在暂停导出修复。'
-      : currentProgressDetail?.step_label || '正在修复导出正文。'
     : contentCompleted
     ? completedDescription
     : workflowDescription
     ? `${paused ? '已暂停：' : ''}${workflowDescription}`
     : layoutChecking
     ? `${paused ? '已暂停：' : ''}${currentProgressDetail?.step_label || '正在检测页栏留白'}，补写 ${contentStats?.layout_completed || 0}/${contentStats?.layout_total || 0} 个小节。`
-    : htmlOutputProgress && currentProgressDetail && ['generating', 'sections-completed', 'word-converting', 'word-completed'].includes(currentProgressDetail.phase)
-    ? `${paused ? '已暂停：' : ''}${currentProgressDetail.phase_label}，${currentProgressDetail.phase === 'generating' ? '已保存' : '已完成'} ${currentProgressDetail.completed}/${currentProgressDetail.total} 个小节。`
+    : htmlOutputProgress && currentProgressDetail && ['generating', 'specialized-generating', 'sections-completed', 'word-converting', 'word-completed'].includes(currentProgressDetail.phase)
+    ? `${paused ? '已暂停：' : ''}${currentProgressDetail.phase_label}，${['generating', 'specialized-generating'].includes(currentProgressDetail.phase) ? '已保存' : '已完成'} ${currentProgressDetail.completed}/${currentProgressDetail.total} 个小节。`
     : planning
     ? paused ? `正文生成已暂停在编排阶段，已完成 ${planningCompleted}/${planningTotal} 个小节。` : `正在编排正文结构，已完成 ${planningCompleted}/${planningTotal} 个小节。`
     : restoring
@@ -576,8 +716,6 @@ function ContentEditPage({
       ? '暂停'
       : paused
         ? '继续'
-        : retryingExportRepair
-          ? '重试导出修复'
         : retryingSectionModification
           ? '重试小节修改'
         : retryingBodyGeneration
@@ -592,8 +730,13 @@ function ContentEditPage({
           ? '重试格式自检'
         : retryingBusinessFill
           ? '重试商务模版填写'
+        : retryingPlannedTasks
+          ? '重试失败任务'
         : businessOnly
-          ? businessFill?.phase === 'completed' ? '重新填写商务模版' : '填写商务模版'
+          ? businessFill?.phase === 'completed' || documentAdjustmentEnabled ? '重新填写商务模版' : '填写商务模版'
+          // 启用 AI 调整后只能全文重新生成（同时退出 AI 调整），小节补写和修改通过 AI 调整完成。
+          : documentAdjustmentEnabled
+            ? '重新生成正文'
           : completedCount === leaves.length && leaves.length
               ? businessFillPending ? '填写商务模版' : '重新生成正文'
               : completedCount > 0
@@ -601,15 +744,15 @@ function ContentEditPage({
                 : '生成正文';
 
   useEffect(() => {
-    if (!outlineData?.outline?.length) {
+    if (!outline?.length) {
       setSelectedItemId('');
       return;
     }
 
-    if (!selectedItemId || !findItem(outlineData.outline, selectedItemId)) {
-      setSelectedItemId(firstLeafId || outlineData.outline[0].id);
+    if (!selectedItem) {
+      selectOutlineItemById(firstLeafId || outline[0].id);
     }
-  }, [firstLeafId, outlineData, selectedItemId]);
+  }, [firstLeafId, outline, selectedItem, selectOutlineItemById]);
 
   useEffect(() => {
     window.yibiao?.config.load()
@@ -705,13 +848,11 @@ function ContentEditPage({
 
   // 失败重试续接原正文会话及后处理阶段，转换失败则只续转 Word。
   const retryFailedSections = async () => {
-    if (taskBlocksGeneration || (!retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck && !retryingBusinessFill && !retryingExportRepair)) return;
+    if (taskBlocksGeneration || (!retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck && !retryingBusinessFill && !retryingPlannedTasks)) return;
     try {
       await window.yibiao?.tasks.startContentGeneration({ retryFailedSections: true });
       trackConfigUsage({ content_generation_action: 'retry_failed_sections' });
-      showToast(retryingExportRepair
-        ? '导出修复已从原会话继续'
-        : retryingBusinessFill && !retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck
+      showToast(retryingBusinessFill && !retryingWordConversion && !retryingConsistency && !retryingSectionModification && !retryingBodyGeneration && !retryingTableCleanup && !retryingLayoutCheck
         ? '商务模版填写已从原会话继续'
         : retryingLayoutCheck ? '格式自检已从原进度继续' : retryingTableCleanup ? '去表格已从原会话继续' : retryingSectionModification ? '小节修改已从原会话继续' : retryingBodyGeneration ? '正文生成已从原会话继续' : retryingConsistency ? '一致性审计已从原会话继续' : retryingWordConversion ? 'Word 转换重试已在后台启动' : '失败小节重试任务已在后台启动', 'success');
     } catch (error) {
@@ -729,7 +870,7 @@ function ContentEditPage({
       void resumeGeneration();
       return;
     }
-    if (retryingWordConversion || retryingConsistency || retryingSectionModification || retryingBodyGeneration || retryingTableCleanup || retryingLayoutCheck || retryingBusinessFill || retryingExportRepair) {
+    if (retryingWordConversion || retryingConsistency || retryingSectionModification || retryingBodyGeneration || retryingTableCleanup || retryingLayoutCheck || retryingBusinessFill || retryingPlannedTasks) {
       void retryFailedSections();
       return;
     }
@@ -758,7 +899,7 @@ function ContentEditPage({
     });
     trackConfigUsage({
       table_requirement: savedGenerationOptions.tableRequirement,
-      use_mermaid_images: savedGenerationOptions.useMermaidImages,
+      use_svg_images: savedGenerationOptions.imageQuantity > 0,
       use_ai_images: savedGenerationOptions.useAiImages,
       image_quantity: savedGenerationOptions.imageQuantity,
       ...buildImageLayoutUsage(savedGenerationOptions),
@@ -817,9 +958,10 @@ function ContentEditPage({
         ? await resolveAiImageOptions(normalizedOptions, nextImageModelAvailable, 'generation', disableAiImages)
         : normalizedOptions;
       if (!savedGenerationOptions) return;
-      const regenerate = leaves.length > 0
+      // 启用 AI 调整后主按钮只做全文重新生成。
+      const regenerate = documentAdjustmentEnabled || (leaves.length > 0
         ? completedCount === leaves.length && !businessFillPending
-        : businessFill?.phase === 'completed';
+        : businessFill?.phase === 'completed');
       const contentGenerationAction: ContentGenerationAction = regenerate
           ? 'regenerate'
           : completedCount > 0
@@ -844,113 +986,157 @@ function ContentEditPage({
       const config = await window.yibiao?.config.load();
       const nextImageModelStatus = config?.image_model?.status || 'untested';
       const nextImageModelAvailable = nextImageModelStatus === 'available';
-      const savedGenerationOptions = await resolveAiImageOptions(
-        normalizeContentGenerationOptions(contentGenerationOptions, nextImageModelAvailable),
-        nextImageModelAvailable,
-        'section',
-        disableAiImages,
-      );
+      const savedGenerationOptions = requirementItem.content_mode === 'engineering-appendix' || requirementItem.content_mode === 'priced-boq'
+        ? normalizeContentGenerationOptions(contentGenerationOptions, nextImageModelAvailable)
+        : await resolveAiImageOptions(
+            normalizeContentGenerationOptions(contentGenerationOptions, nextImageModelAvailable),
+            nextImageModelAvailable,
+            'section',
+            disableAiImages,
+          );
       if (!savedGenerationOptions) return;
-      await window.yibiao?.tasks.startContentGeneration({
-        regenerate: true,
-        targetItemId: requirementItem.id,
-        requirement: regenerateRequirement,
-      });
+      // 启用 AI 调整前由原正文会话修改小节；启用后交给投标文件调整任务。
+      if (documentAdjustmentEnabled) {
+        await window.yibiao?.tasks.startBidDocumentAdjustment({
+          sectionIds: [requirementItem.id],
+          requirement: regenerateRequirement,
+        });
+      } else {
+        await window.yibiao?.tasks.startContentGeneration({
+          regenerate: true,
+          targetItemId: requirementItem.id,
+          requirement: regenerateRequirement,
+        });
+      }
       trackConfigUsage({
         table_requirement: savedGenerationOptions.tableRequirement,
-        use_mermaid_images: savedGenerationOptions.useMermaidImages,
+        use_svg_images: savedGenerationOptions.imageQuantity > 0,
         use_ai_images: savedGenerationOptions.useAiImages,
         content_generation_action: 'regenerate_section',
         enable_consistency_audit: false,
         consistency_repair_mode: 'agent',
         enable_original_plan_coverage_audit: false,
       }, config);
-      setSelectedItemId(requirementItem.id);
+      selectOutlineItemById(requirementItem.id);
       setRequirementItem(null);
       setRegenerateRequirement('');
-      showToast('小节重新生成任务已在后台启动', 'success');
+      showToast(documentAdjustmentEnabled ? '小节修改已交给 AI 调整，正在后台处理' : '小节重新生成任务已在后台启动', 'success');
     } catch (error) {
-      showToast(error instanceof Error ? error.message : '启动小节重新生成失败', 'error');
+      showToast(error instanceof Error ? error.message : '启动小节修改失败', 'error');
     } finally {
       setSectionSubmitting(false);
     }
   };
 
-  // 每次明确点击都读取最新正文；重复点击同一小节也生成新的临时 Word。
+  // 每次明确点击可预览小节都读取最新正文；尚未落盘的小节不发无效预览请求。
   const selectOutlineItem = (item: OutlineItem) => {
-    setSelectedItemId(item.id);
+    selectOutlineItemById(item.id);
     if (item.children?.length) return;
-    if (item.content_mode === 'ai-generate') {
-      setWordPreviewRequest((previous) => ({ sectionId: item.id, context: wordContentContext, version: (previous?.version || 0) + 1 }));
+    if (isHtmlBodyContentMode(item.content_mode)) {
+      if (canPreviewHtmlLeaf(item)) {
+        setWordPreviewRequest((previous) => ({ sectionId: item.id, context: wordContentContext, version: (previous?.version || 0) + 1 }));
+      }
     } else if (businessChapterIds.has(item.id)) {
       setWordPreviewRequest((previous) => ({ sectionId: item.id, context: businessWordContext, version: (previous?.version || 0) + 1 }));
     }
   };
 
+  // 每行独立缩进，收起分组时只隐藏目录子树。
   const renderTree = (items: OutlineItem[], level = 0): ReactNode => items.map((item) => {
     const meta = outlineMeta.get(item.id);
     const status = meta?.status || 'idle';
     const isLeaf = !item.children?.length;
-    const previewReady = isLeaf && item.content_mode === 'ai-generate' && previewReadySectionIds.has(item.id);
+    const isHtmlBodyLeaf = isLeaf && isHtmlBodyContentMode(item.content_mode);
+    const isExpanded = !collapsedOutlineIds.has(item.id);
+    const title = formatOutlineTitle(item.number, item.title, exportFormat.headings[Math.min(level, 5)]);
+    const canPreview = isHtmlBodyLeaf && canPreviewHtmlLeaf(item);
+    const leafWords = meta?.words || 0;
     const leafCount = meta?.leafCount || 0;
     const modeLabel = isLeaf && item.content_mode ? OUTLINE_CONTENT_MODE_LABELS[item.content_mode] : '';
+    const htmlSubtitle = isHtmlBodyLeaf
+      ? status === 'success'
+        ? `${modeLabel} · 已完成${leafWords > 0 ? `（${leafWords} 字）` : ''} · Word 预览`
+        : status === 'error'
+          ? `${modeLabel} · 生成失败${canPreview ? ' · Word 预览' : ''}`
+          : canPreview
+            ? `${modeLabel} · ${taskInFlight ? '正文已生成，后处理中' : '已生成待转 Word'}${leafWords > 0 ? `（${leafWords} 字）` : ''} · Word 预览`
+            : `${modeLabel} · ${statusLabels[status]}`
+      : '';
 
     return (
-      <div className="content-outline-node" key={item.id} style={{ '--content-level': level } as CSSProperties}>
-        <button
-          type="button"
-          className={`content-outline-item is-${status}${selectedItemId === item.id ? ' is-active' : ''}`}
-          onClick={() => selectOutlineItem(item)}
-        >
-          <span className="content-outline-dot" aria-hidden="true" />
-          <span className="content-outline-text">
-            <strong>{formatOutlineTitle(item.number, item.title, exportFormat.headings[Math.min(level, 5)])}</strong>
-            <small>{isLeaf ? item.content_mode === 'ai-generate' ? `${modeLabel} · ${status === 'success' ? '已完成' : statusLabels[status]} · ${previewReady ? '可预览' : 'Word 预览'}`
-              : ruleChapterIds.has(item.id) ? `${modeLabel} · ${rulePageLabel}${rulePage?.phase === 'completed' ? ' · Word 预览' : ''}`
-              : businessChapterIds.has(item.id) ? `${modeLabel} · ${businessPhaseLabel} · Word 预览`
-                : item.content_mode === 'directory-generate' ? `${modeLabel} · 导出时生成` : `${modeLabel || '未标记'} · ${statusLabels[status]}` : `${leafCount} 个小节`}</small>
-          </span>
-          {isLeaf && item.content_mode === 'ai-generate' && (status === 'success' || status === 'error') ? (
-            <Popover.Root
-              open={!taskBlocksGeneration && confirmRegenerateItem?.id === item.id}
-              onOpenChange={(open) => setConfirmRegenerateItem(open && !taskBlocksGeneration ? item : null)}
+      <div className="content-outline-node" key={item.id}>
+        <div className="content-outline-row" style={{ '--content-level': level } as CSSProperties}>
+          {!isLeaf && (
+            <button
+              type="button"
+              className="content-outline-toggle"
+              aria-label={`${isExpanded ? '折叠' : '展开'} ${title}`}
+              aria-expanded={isExpanded}
+              onClick={() => setCollapsedOutlineIds((previous) => {
+                const next = new Set(previous);
+                if (next.has(item.id)) next.delete(item.id);
+                else next.add(item.id);
+                return next;
+              })}
             >
-              <Popover.Trigger asChild>
-                <em
-                  className={taskBlocksGeneration ? undefined : 'is-clickable'}
-                  aria-disabled={taskBlocksGeneration}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    if (taskBlocksGeneration) event.preventDefault();
-                  }}
-                >重新生成</em>
-              </Popover.Trigger>
-              <Popover.Portal>
-                <Popover.Content className="content-regenerate-popover" side="top" align="end" sideOffset={8}>
-                  <strong>重新生成此小节？</strong>
-                  <span>{status === 'error' ? '将重新尝试生成失败的小节。' : '将覆盖当前正文内容。'}</span>
-                  <div>
-                    <button
-                      type="button"
-                      className="primary-action"
-                      disabled={taskBlocksGeneration}
-                      onClick={() => {
-                        setRequirementItem(item);
-                        setRegenerateRequirement('');
-                        setConfirmRegenerateItem(null);
-                      }}
-                    >是</button>
-                    <Popover.Close className="secondary-action" type="button">否</Popover.Close>
-                  </div>
-                  <Popover.Arrow className="content-regenerate-popover-arrow" />
-                </Popover.Content>
-              </Popover.Portal>
-            </Popover.Root>
-          ) : (
-            <em>{isLeaf && item.content_mode === 'ai-generate' ? '查看 Word' : statusLabels[status]}</em>
+              <span aria-hidden="true">›</span>
+            </button>
           )}
-        </button>
-        {item.children?.length ? renderTree(item.children, level + 1) : null}
+          <button
+            type="button"
+            className={`content-outline-item is-${status}${selectedItemId === item.id ? ' is-active' : ''}`}
+            onClick={() => selectOutlineItem(item)}
+          >
+            <span className="content-outline-dot" aria-hidden="true" />
+            <span className="content-outline-text">
+              <strong title={title}>{title}</strong>
+              <small>{isLeaf ? isHtmlBodyLeaf ? htmlSubtitle
+                : ruleChapterIds.has(item.id) ? `${modeLabel} · ${rulePageLabel}${rulePage?.phase === 'completed' ? ' · Word 预览' : ''}`
+                : businessChapterIds.has(item.id) ? `${modeLabel} · ${businessPhaseLabel} · Word 预览`
+                  : item.content_mode === 'directory-generate' ? `${modeLabel} · 导出时生成` : `${modeLabel || '未标记'} · ${statusLabels[status]}` : `${leafCount} 个小节`}</small>
+            </span>
+            {isHtmlBodyLeaf && !(item.content_mode === 'priced-boq' && hasPricedBoq) && (status === 'success' || status === 'error') ? (
+              <Popover.Root
+                open={!taskBlocksGeneration && confirmRegenerateItem?.id === item.id}
+                onOpenChange={(open) => setConfirmRegenerateItem(open && !taskBlocksGeneration ? item : null)}
+              >
+                <Popover.Trigger asChild>
+                  <em
+                    className={taskBlocksGeneration ? undefined : 'is-clickable'}
+                    aria-disabled={taskBlocksGeneration}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (taskBlocksGeneration) event.preventDefault();
+                    }}
+                  >重新生成</em>
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Content className="content-regenerate-popover" side="top" align="end" sideOffset={8}>
+                    <strong>重新生成此小节？</strong>
+                    <span>{status === 'error' ? '将重新尝试生成失败的小节。' : '将覆盖当前正文内容。'}</span>
+                    <div>
+                      <button
+                        type="button"
+                        className="primary-action"
+                        disabled={taskBlocksGeneration}
+                        onClick={() => {
+                          setRequirementItem(item);
+                          setRegenerateRequirement('');
+                          setConfirmRegenerateItem(null);
+                        }}
+                      >是</button>
+                      <Popover.Close className="secondary-action" type="button">否</Popover.Close>
+                    </div>
+                    <Popover.Arrow className="content-regenerate-popover-arrow" />
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            ) : (
+              <em>{isHtmlBodyLeaf ? (canPreview ? '查看 Word' : statusLabels[status]) : statusLabels[status]}</em>
+            )}
+          </button>
+        </div>
+        {isExpanded && item.children?.length ? renderTree(item.children, level + 1) : null}
       </div>
     );
   });
@@ -968,16 +1154,63 @@ function ContentEditPage({
 
   return (
     <div className="plan-step-body content-generation-page">
-      <section className="content-generation-command-bar">
+      <section className="content-generation-command-bar content-generation-command-bar--stacked">
         <div>
           <span className="section-kicker">STEP {stepNumber}</span>
           <strong>正文生成</strong>
           <p>对标记为“AI生成”的叶子小节生成正文；存在商务模版时同步填写模版字段，其他模式保留为待处理。</p>
         </div>
+        <div className="content-generation-actions">
+          {bidTemplateExists && (
+            <button
+              type="button"
+              className="secondary-action"
+              onClick={() => setBusinessReviewMode(awaitingBusinessReview ? 'confirm' : 'edit')}
+              disabled={!businessReviewEditable || documentWriteBusy}
+              title={businessReviewEditable ? undefined : '商务模版字段值填写完成或等待确认时可编辑'}
+            >
+              编辑提取结果
+            </button>
+          )}
+          {developerMode && (
+            <button
+              type="button"
+              className="danger-action"
+              onClick={() => setResetDialogOpen(true)}
+              disabled={resetPending || documentExporting}
+            >
+              {resetPending ? '正在重置...' : '重置正文阶段'}
+            </button>
+          )}
+          {developerStageGate ? (
+            <>
+              <button
+                type="button"
+                className="secondary-action"
+                onClick={() => void restartContentGeneration()}
+                disabled={documentWriteBusy || Boolean(developerStageActionPending)}
+              >
+                {developerStageActionPending === 'restart' ? '正在重新执行...' : '从正文编排重新执行'}
+              </button>
+              <button
+                type="button"
+                className="primary-action"
+                onClick={() => void resumeGeneration()}
+                disabled={documentWriteBusy || Boolean(developerStageActionPending)}
+              >
+                {developerStageActionPending === 'continue' ? '正在继续...' : '继续下一阶段'}
+              </button>
+            </>
+          ) : (
+            <button type="button" className="primary-action" onClick={handleGenerationButtonClick} disabled={documentWriteBusy || generationSubmitting || sectionSubmitting || pausing || (!leaves.length && !bidTemplateExists)}>
+              {generationButtonLabel}
+            </button>
+          )}
+        </div>
         <div className="content-generation-stats" aria-label="正文生成统计">
           <span><strong>{leaves.length}</strong> 个 AI 小节</span>
           {typeof contentStats?.word_conversion_completed === 'number' && <span><strong>{contentStats.word_conversion_completed}</strong> 本次 Word 已转换</span>}
-          <span title={`模板填写 ${modeCounts['template-fill']}，规则和页码 ${modeCounts['rule-page']}，人工填写 ${modeCounts['manual-fill']}，其他模式 ${modeCounts.other}`}><strong>{pendingCount}</strong> 待处理</span>
+          <span title={`通用模板填写 ${modeCounts['template-fill']}，规则和页码 ${modeCounts['rule-page']}，人工填写 ${modeCounts['manual-fill']}`}><strong>{pendingCount}</strong> 待处理</span>
           {bidTemplateExists && (
             <span className={`content-business-fill-status${businessFill?.status === 'error' ? ' is-error' : ''}`} title={businessFillTitle}>
               商务模版 <strong>{businessFillLabel}</strong>
@@ -999,64 +1232,27 @@ function ContentEditPage({
             </span>
           )}
         </div>
-        <div className="content-generation-actions">
-          {bidTemplateExists && (
-            <button
-              type="button"
-              className="secondary-action"
-              onClick={() => setBusinessReviewMode(awaitingBusinessReview ? 'confirm' : 'edit')}
-              disabled={!businessReviewEditable}
-              title={businessReviewEditable ? undefined : '商务模版字段值填写完成或等待确认时可编辑'}
-            >
-              编辑提取结果
-            </button>
-          )}
-          {developerMode && (
-            <button
-              type="button"
-              className="danger-action"
-              onClick={() => setResetDialogOpen(true)}
-              disabled={resetPending}
-            >
-              {resetPending ? '正在重置...' : '重置正文阶段'}
-            </button>
-          )}
-          {developerStageGate ? (
-            <>
-              <button
-                type="button"
-                className="secondary-action"
-                onClick={() => void restartContentGeneration()}
-                disabled={Boolean(developerStageActionPending)}
-              >
-                {developerStageActionPending === 'restart' ? '正在重新执行...' : '从正文编排重新执行'}
-              </button>
-              <button
-                type="button"
-                className="primary-action"
-                onClick={() => void resumeGeneration()}
-                disabled={Boolean(developerStageActionPending)}
-              >
-                {developerStageActionPending === 'continue' ? '正在继续...' : '继续下一阶段'}
-              </button>
-            </>
-          ) : (
-            <button type="button" className="primary-action" onClick={handleGenerationButtonClick} disabled={generationSubmitting || sectionSubmitting || pausing || (!leaves.length && !bidTemplateExists)}>
-              {generationButtonLabel}
-            </button>
-          )}
-        </div>
       </section>
 
-      <section className="content-generation-workspace">
-        <aside className="content-outline-panel">
+      <section
+        className="content-generation-workspace content-generation-workspace--technical"
+        ref={workspaceRef}
+        style={{
+          '--content-outline-width': `${visibleOutlineWidth}px`,
+          '--content-outline-splitter-width': `${OUTLINE_SPLITTER_WIDTH}px`,
+        } as CSSProperties}
+      >
+        <aside className="content-outline-panel" id="technical-content-outline">
           <div className="analysis-result-head">
             <strong>标书目录</strong>
             <span>{leaves.length} 个小节</span>
           </div>
           <div className={`content-outline-stats${statsCollapsed ? ' is-collapsed' : ''}`}>
             <button type="button" onClick={() => setStatsCollapsed((prev) => !prev)} aria-expanded={!statsCollapsed}>
-              <span>{businessPanel?.label ?? displayProgressLabel}</span>
+              <span>{documentAdjusting ? ({
+                preparing: '准备调整', diagnosing: '诊断导出问题', adjusting: 'AI调整中',
+                refreshing: '刷新内容', verifying: '复核整本转换',
+              } as Record<string, string>)[adjustmentTask?.stats?.adjustment?.phase || ''] || 'AI调整中' : businessPanel?.label ?? displayProgressLabel}</span>
               <strong>{businessPanel?.count ?? displayProgressCount}</strong>
               <em>{statsCollapsed ? '展开' : '折叠'}</em>
             </button>
@@ -1069,6 +1265,18 @@ function ContentEditPage({
                   label={`${businessPanel?.label ?? progressPhaseLabel}进度 ${businessPanel?.progress ?? displayProgress}%`}
                 />
                 <p>{businessPanel?.description ?? progressDescription}</p>
+                {documentAdjustmentEnabled && <p>已启用 AI 调整：目录和正文请通过“AI调整”修改；如需手动调整，请重置正文阶段。</p>}
+                {adjustmentTask?.status === 'error' && <>
+                  <p role="alert">{adjustmentTask.error}</p>
+                  <button type="button" className="secondary-action" disabled={taskBlocksGeneration} onClick={async () => {
+                    try {
+                      await window.yibiao!.tasks.startBidDocumentAdjustment({ resume: true });
+                    } catch (error) {
+                      showToast(error instanceof Error ? error.message : '继续调整失败', 'error');
+                    }
+                  }}>继续调整</button>
+                </>}
+                {documentAdjusting && <p>{adjustmentTask?.logs.at(-1)}</p>}
                 {businessPanel?.rulePage && <p>{businessPanel.rulePage}</p>}
                 {failedCount > 0 && <small>失败 {failedCount} 个小节</small>}
               </div>
@@ -1078,6 +1286,41 @@ function ContentEditPage({
             {renderTree(outlineData.outline)}
           </div>
         </aside>
+
+        <div
+          className="content-outline-resize-handle"
+          role="separator"
+          tabIndex={0}
+          aria-label="标书目录宽度"
+          aria-controls="technical-content-outline"
+          aria-orientation="vertical"
+          aria-valuemin={minOutlineWidth}
+          aria-valuemax={maxOutlineWidth}
+          aria-valuenow={visibleOutlineWidth}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            // 捕获指针，移出窄拖柄也能继续拖动；松开或取消时由浏览器释放。
+            event.preventDefault();
+            event.currentTarget.focus({ preventScroll: true });
+            outlineDragStart.current = { x: event.clientX, width: visibleOutlineWidth };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            // 以按下时的宽度和实际位移调整，拖柄不会跳动。
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+              const { x, width } = outlineDragStart.current;
+              setOutlineWidth(clampOutlineWidth(width + event.clientX - x));
+            }
+          }}
+          onKeyDown={(event) => {
+            // 分隔线获得焦点后，左右键调整目录宽度。
+            const delta = event.key === 'ArrowLeft' ? -16 : event.key === 'ArrowRight' ? 16 : 0;
+            if (delta) {
+              event.preventDefault();
+              setOutlineWidth(clampOutlineWidth(visibleOutlineWidth + delta));
+            }
+          }}
+        />
 
         <article className="content-reader-panel">
           <div className="content-reader-head">
@@ -1096,14 +1339,41 @@ function ContentEditPage({
                   onClick={() => void recompileRulePage()}
                 >重新编制</button>
               )}
-              <span className={`content-status-badge is-${selectedIsWord || selectedIsBusinessWord ? 'pending' : selectedStatus}`}>{selectedIsWord || selectedIsBusinessWord ? 'Word 只读预览' : statusLabels[selectedStatus]}</span>
+              <span className={`content-status-badge is-${selectedCanPreviewHtmlWord || selectedIsBusinessWord ? 'pending' : selectedStatus}`}>{selectedCanPreviewHtmlWord || selectedIsBusinessWord ? 'Word 只读预览' : statusLabels[selectedStatus]}</span>
             </div>
           </div>
 
-          {selectedItem && selectedIsWord ? (
+          {selectedItem && selectedCanPreviewHtmlWord ? (
             <ContentWordPreview key={selectedItem.id} sectionId={selectedItem.id} requestVersion={wordRequestVersion} contentContext={wordContentContext} />
           ) : selectedItem && selectedIsBusinessWord ? (
             <ContentWordPreview key={`business-${selectedItem.id}`} source="business" sectionId={selectedItem.id} requestVersion={wordRequestVersion} contentContext={businessWordContext} />
+          ) : selectedItem && selectedIsDirectory ? (
+            <div className="content-toc-preview">
+              <div className="content-toc-sheet">
+                <h3 className="content-toc-sheet-title">{selectedItem.title || '目录'}</h3>
+                {tocPreviewEntries.length > 0 ? (
+                  <ol className="content-toc-list">
+                    {tocPreviewEntries.map((entry) => (
+                      <li
+                        key={entry.id}
+                        className={`content-toc-entry is-level-${Math.min(entry.level, 6)}`}
+                        style={{ '--toc-level': entry.level - 1 } as CSSProperties}
+                      >
+                        <button
+                          type="button"
+                          className="content-toc-row"
+                          onClick={() => selectOutlineItemById(entry.id)}
+                        >
+                          <span className="content-toc-title">{entry.displayTitle}</span>
+                          <span className="content-toc-leader" aria-hidden="true" />
+                          <span className="content-toc-page">—</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                ) : null}
+              </div>
+            </div>
           ) : selectedItem && selectedIsRuleChapter ? (
             <div className="markdown-empty-state content-generation-empty">
               <strong>{rulePage?.status === 'error' ? `编制失败：${rulePage.error || '未知错误'}` : `规则和页码${rulePageLabel}`}</strong>
@@ -1113,13 +1383,16 @@ function ContentEditPage({
             </div>
           ) : selectedItem && selectedIsLeaf ? (
             <div className="markdown-empty-state content-generation-empty">
-              <strong>{getLeafStatus(selectedItem, sections) === 'error'
+              <strong>{selectedStatus === 'error'
                 ? sections[selectedItem.id]?.error || '正文生成失败'
-                : selectedItem.content_mode === 'ai-generate' ? '正文待生成'
+                : isHtmlBodyContentMode(selectedItem.content_mode)
+                  ? selectedStatus === 'planning' ? '正在编排正文结构'
+                    : selectedStatus === 'running' ? '正在生成本节正文'
+                      : '正文待生成'
                   : selectedItem.content_mode === 'directory-generate' ? '导出时生成目录' : '该小节等待后续处理'}</strong>
-              <p>{selectedItem.content_mode && selectedItem.content_mode !== 'ai-generate'
-                ? `${pendingModeDescriptions[selectedItem.content_mode]}${selectedItem.content_mode === 'other' && selectedItem.content_mode_note ? ` ${selectedItem.content_mode_note}` : ''}`
-                : taskInFlight ? '如果该小节正在生成，模型返回内容后会实时显示在这里。' : paused ? '任务已暂停，可点击继续。' : '点击生成正文后，后台会按 AI 生成小节生成内容。'}</p>
+              <p>{selectedItem.content_mode && !isHtmlBodyContentMode(selectedItem.content_mode)
+                ? pendingModeDescriptions[selectedItem.content_mode]
+                : taskInFlight ? '本节受限 HTML 落盘后将自动在此处渲染 Word 预览。' : paused ? '任务已暂停，可点击继续。' : '点击生成正文后，后台会自动生成该小节内容。'}</p>
             </div>
           ) : (
             <div className="markdown-empty-state content-generation-empty">
@@ -1147,7 +1420,7 @@ function ContentEditPage({
         open={Boolean(aiImageUnavailableTarget)}
         onOpenChange={(open) => { if (!open) setAiImageUnavailableTarget(null); }}
         title="AI 生图不可用"
-        description="您启用了AI生图，但检测结果显示不可用。继续生成将关闭本项目的AI生图，改用其他已开启的图片类型，是否继续"
+        description="您启用了AI生图，但检测结果显示不可用。继续生成将关闭本项目的AI生图，原AI图片类型将自动改由SVG矢量图绘制，是否继续"
         actions={(
           <>
             <button type="button" className="secondary-action" onClick={() => setAiImageUnavailableTarget(null)}>取消</button>
@@ -1243,7 +1516,11 @@ function ContentEditPage({
             <textarea
               value={regenerateRequirement}
               onChange={(event) => setRegenerateRequirement(event.target.value)}
-              placeholder="例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。"
+              placeholder={requirementItem?.content_mode === 'engineering-appendix'
+                ? '例如：补充主要施工机械与检测仪器型号，核对各施工阶段劳动力安排。'
+                : requirementItem?.content_mode === 'priced-boq'
+                  ? '例如：调整分部分项综合单价区间，将投标总报价控制在最高限价的95%左右。'
+                  : '例如：强化实施步骤，减少背景描述，突出设备配置与运维响应。'}
             />
             <div className="content-regenerate-actions">
               <Dialog.Close className="secondary-action" type="button">取消</Dialog.Close>

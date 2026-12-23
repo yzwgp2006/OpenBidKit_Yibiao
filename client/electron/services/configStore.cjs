@@ -1,8 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const jevDefaults = require('../shared/jevDefaults.json');
 const { getConfigFilePath } = require('../utils/paths.cjs');
 const { createAnalyticsClientId } = require('../utils/machineIdentity.cjs');
 const { defaultExportFormat, normalizeExportFormat } = require('./exportFormatDefaults.cjs');
+const { DEFAULT_EXPORT_TEMPLATE_ID } = require('./systemExportTemplates.cjs');
+const { DEFAULT_OFFICIAL_MODEL_BASE_URL, resolveOfficialApiEndpoints } = require('./officialApiEndpoints.cjs');
 
 const textModelProviders = ['official', 'jinlong', 'volcengine', 'deepseek', 'agnes', 'custom'];
 const imageModelProviders = ['official', 'jinlong', 'volcengine', 'google-ai-studio', 'agnes', 'custom', 'comfyui'];
@@ -22,7 +25,7 @@ const googleImageSizes = ['512', '1K', '2K', '4K'];
 const agnesImageRatios = ['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9'];
 
 const textProviderBaseUrls = {
-  official: 'https://v3.yibiao.pro/qhp-ai/anonymous/openai/v1',
+  official: DEFAULT_OFFICIAL_MODEL_BASE_URL,
   jinlong: 'https://jlaudeapi.com/v1',
   volcengine: 'https://ark.cn-beijing.volces.com/api/v3',
   deepseek: 'https://api.deepseek.com',
@@ -143,7 +146,7 @@ const defaultImageModelProfiles = {
     model_name: '',
     image_size: '1024x1024',
     image_ratio: '1:1',
-    image_watermark: true,
+    image_watermark: false,
     request_mode: 'normal',
     concurrency_limit: DEFAULT_IMAGE_CONCURRENCY_LIMIT,
     status: 'untested',
@@ -215,13 +218,16 @@ const defaultConfig = {
       provider: 'local',
       mineru_token: '',
     },
-    mermaid_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
-    html_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
+    coding_image_concurrency_limit: DEFAULT_COMPONENT_CONCURRENCY_LIMIT,
+    jev_base_url: jevDefaults.baseUrl,
+    jev_model_name: jevDefaults.modelName,
+    jev_api_key: '',
   },
   update_channel: 'atomgit',
   gpu_hardware_acceleration_enabled: true,
   gpu_hardware_acceleration_configured: true,
   export_format: defaultExportFormat,
+  technical_plan_default_export_template_id: DEFAULT_EXPORT_TEMPLATE_ID,
   agent_auto_answer_enabled: DEFAULT_AGENT_AUTO_ANSWER_ENABLED,
   developer_mode: false,
   developer_token_stats_auto_open: false,
@@ -308,7 +314,7 @@ function normalizeComponentConcurrencyLimit(value, fallback = DEFAULT_COMPONENT_
   return Math.min(MAX_COMPONENT_CONCURRENCY_LIMIT, Math.max(MIN_COMPONENT_CONCURRENCY_LIMIT, Math.round(number)));
 }
 
-// 归一化组件设置（文件解析 + Mermaid/HTML 转换并发）。
+// 归一化文件解析、Coding 转图并发和 Jev 连接设置；升级时迁移旧 HTML 并发并清除废弃键。
 function normalizeComponentsConfig(source) {
   const components = source && typeof source === 'object' ? source : {};
   const fileParser = components.file_parser && typeof components.file_parser === 'object'
@@ -319,14 +325,15 @@ function normalizeComponentsConfig(source) {
       provider: fileParser.provider || defaultConfig.components.file_parser.provider,
       mineru_token: fileParser.mineru_token || defaultConfig.components.file_parser.mineru_token,
     },
-    mermaid_concurrency_limit: normalizeComponentConcurrencyLimit(
-      components.mermaid_concurrency_limit,
-      defaultConfig.components.mermaid_concurrency_limit,
+    coding_image_concurrency_limit: normalizeComponentConcurrencyLimit(
+      components.coding_image_concurrency_limit ?? components.html_concurrency_limit,
+      defaultConfig.components.coding_image_concurrency_limit,
     ),
-    html_concurrency_limit: normalizeComponentConcurrencyLimit(
-      components.html_concurrency_limit,
-      defaultConfig.components.html_concurrency_limit,
-    ),
+    jev_base_url: (components.jev_base_url ?? defaultConfig.components.jev_base_url).trim(),
+    jev_model_name: (components.jev_model_name ?? defaultConfig.components.jev_model_name).trim(),
+    jev_api_key: typeof components.jev_api_key === 'string'
+      ? components.jev_api_key.trim()
+      : defaultConfig.components.jev_api_key,
   };
 }
 
@@ -544,6 +551,7 @@ function normalizeConfig(config) {
     gpu_hardware_acceleration_enabled: gpuHardwareAccelerationEnabled,
     gpu_hardware_acceleration_configured: gpuHardwareAccelerationConfigured === false ? true : gpuHardwareAccelerationConfigured,
     export_format: normalizeExportFormat(source.export_format),
+    technical_plan_default_export_template_id: source.technical_plan_default_export_template_id ?? defaultConfig.technical_plan_default_export_template_id,
     agent_auto_answer_enabled: source.agent_auto_answer_enabled === undefined
       ? defaultConfig.agent_auto_answer_enabled
       : Boolean(source.agent_auto_answer_enabled),
@@ -558,8 +566,24 @@ function normalizeConfig(config) {
   };
 }
 
+// 管理用户配置读写，开发用官方地址只覆盖运行态配置。
 function createConfigStore(app) {
   const configFile = getConfigFilePath(app);
+  const { modelBaseUrl } = resolveOfficialApiEndpoints(app);
+
+  // 在落盘之后为当前进程覆盖官方档案和正在使用的官方地址。
+  function withOfficialModelBaseUrl(config) {
+    if (modelBaseUrl === DEFAULT_OFFICIAL_MODEL_BASE_URL) return config;
+    const officialText = { ...config.text_model_profiles.official, base_url: modelBaseUrl };
+    const officialImage = { ...config.image_model_profiles.official, base_url: modelBaseUrl };
+    return {
+      ...config,
+      text_model_profiles: { ...config.text_model_profiles, official: officialText },
+      base_url: config.text_model_provider === 'official' ? modelBaseUrl : config.base_url,
+      image_model_profiles: { ...config.image_model_profiles, official: officialImage },
+      image_model: config.image_model.provider === 'official' ? officialImage : config.image_model,
+    };
+  }
 
   function persist(config) {
     let tempFile = '';
@@ -597,7 +621,7 @@ function createConfigStore(app) {
       if (!fs.existsSync(configFile)) {
         const config = withAnalyticsIdentity(normalizeConfig());
         persist(config);
-        return config;
+        return withOfficialModelBaseUrl(config);
       }
 
       try {
@@ -608,7 +632,7 @@ function createConfigStore(app) {
         if (JSON.stringify(parsedConfig) !== JSON.stringify(nextConfig)) {
           persist(nextConfig);
         }
-        return nextConfig;
+        return withOfficialModelBaseUrl(nextConfig);
       } catch (error) {
         throw new Error(`配置文件读取失败：${error.message}`);
       }

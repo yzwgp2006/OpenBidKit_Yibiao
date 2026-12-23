@@ -1,6 +1,10 @@
 const { ipcMain } = require('electron');
 
 function registerTaskIpc({ taskService }) {
+  ipcMain.handle('tasks:start-bid-document-adjustment', (event, payload) => {
+    taskService.subscribe(event.sender);
+    return taskService.startBidDocumentAdjustment({ ...payload, origin: 'user' });
+  });
   ipcMain.handle('tasks:start-bid-section-extraction', (event, payload) => {
     taskService.subscribe(event.sender);
     return taskService.startBidSectionExtraction(payload);
@@ -9,17 +13,14 @@ function registerTaskIpc({ taskService }) {
     taskService.subscribe(event.sender);
     return taskService.startBidAnalysis(payload);
   });
+  ipcMain.handle('tasks:cancel-pending-bid-analysis', () => taskService.cancelPendingBidAnalysis());
   ipcMain.handle('tasks:start-outline-generation', (event, payload) => {
     taskService.subscribe(event.sender);
     return taskService.startOutlineGeneration(payload);
   });
-  ipcMain.handle('tasks:confirm-outline-selection', (event, payload) => {
+  ipcMain.handle('tasks:start-outline-node-classification', (event, payload) => {
     taskService.subscribe(event.sender);
-    return taskService.confirmOutlineSelection(payload);
-  });
-  ipcMain.handle('tasks:suppress-outline-selection-auto-confirmation', (event, payload) => {
-    taskService.subscribe(event.sender);
-    return taskService.suppressOutlineSelectionAutoConfirmation(payload);
+    return taskService.startOutlineNodeClassification(payload);
   });
   ipcMain.handle('tasks:confirm-business-fill-review', (event, payload) => {
     taskService.subscribe(event.sender);
@@ -60,6 +61,10 @@ function registerTaskIpc({ taskService }) {
   ipcMain.handle('tasks:start-duplicate-analysis', (event, payload) => {
     taskService.subscribe(event.sender);
     return taskService.startDuplicateAnalysis(payload);
+  });
+  ipcMain.handle('tasks:cancel-duplicate-analysis', (event) => {
+    taskService.subscribe(event.sender);
+    return taskService.cancelDuplicateAnalysis();
   });
   ipcMain.handle('tasks:start-blind-check', (event, payload) => {
     taskService.subscribe(event.sender);

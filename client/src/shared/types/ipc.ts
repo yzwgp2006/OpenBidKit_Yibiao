@@ -5,7 +5,7 @@ import type { ClientConfig, ConfigSaveResult, ImageModelTestResult, ModelInfoRes
 import type { KnowledgeAnalysisSnapshot, KnowledgeBaseEvent, KnowledgeBaseIndex, KnowledgeBaseIndexMutationResult, KnowledgeBaseMutationResult, KnowledgeBaseSearchRequest, KnowledgeBaseSearchPage, KnowledgeBaseRetryDocumentResult, KnowledgeBaseStartMatchingResult, KnowledgeBaseUploadResult, KnowledgeDocument, KnowledgeFolder, KnowledgeItem } from '../../features/knowledge-base/types';
 import type { RejectionCheckWorkspacePatch, RejectionCheckWorkspaceState, RejectionDocumentRole } from '../../features/rejection-check/types';
 import type { BlindCheckCredentialWord, BlindCheckPreset, BlindCheckProfile, BlindCheckTenderSources, BlindCheckWorkspacePatch, BlindCheckWorkspaceState } from '../../features/blind-check/types';
-import type { BidAnalysisMode, BidAnalysisTaskState, BidSectionMode, BidTemplateInspection, BusinessFillReview, BusinessFillReviewSubmission, ContentGenerationOptions, ContentGenerationPlanState, ContentGenerationProgressDetail, ContentGenerationRuntimeState, ContentGenerationSectionState, DetectedBidSection, GlobalFactGroupState, SaveOutlineRequest, SaveOutlineSelectionRequest, TechnicalPlanGenerationConfig, TechnicalPlanState, TechnicalPlanStep } from '../../features/technical-plan/types';
+import type { BidAnalysisLaunchResult, BidAnalysisMode, BidAnalysisStartRequest, BidAnalysisTaskState, BidSectionMode, BidTemplateInspection, BusinessFillReview, BusinessFillReviewSubmission, ContentGenerationOptions, ContentGenerationPlanState, ContentGenerationProgressDetail, ContentGenerationRuntimeState, ContentGenerationSectionState, DetectedBidSection, GlobalFactGroupState, SaveOutlineRequest, TechnicalPlanGenerationConfig, TechnicalPlanState, TechnicalPlanStep } from '../../features/technical-plan/types';
 import type { FeasibilityProjectInfo, FeasibilityReportState, FeasibilityReportStep, FeasibilitySaveOutlineRequest, FeasibilitySourceFile } from '../../features/feasibility-report/types';
 import type { CredentialCertificate, CredentialEmployee, CredentialImageFieldKey, CredentialLibraryImportResult, CredentialLibraryMutationResult, CredentialLibraryProfile, CredentialLibrarySnapshot, CredentialOtherMaterial, CredentialProject, CredentialRecordSavePayload } from '../../features/credential-library/types';
 import type { ExportFormatConfig, ExportTemplateRecord } from './exportFormat';
@@ -65,6 +65,8 @@ export interface WordExportResult {
   path?: string;
   message?: string;
   warnings?: string[];
+  /** 投标文件导出失败且尚未启用 AI 调整时的失败现场 ID，确认启用后据此修复。 */
+  adjustment_failure_id?: string;
 }
 
 export interface CheckResultExportResult {
@@ -587,7 +589,7 @@ export interface DonationPromptPayload {
 
 export interface DeveloperLayoutFigureRequest {
   id: string;
-  generation: 'aiImage' | 'mermaid' | 'htmlImage';
+  generation: 'aiImage' | 'svgImage' | 'htmlImage';
   prompt: string;
   caption: string;
   /** 画框比例，由版面预算给定；html 图按它定画布，其余按它居中裁切。 */
@@ -602,7 +604,7 @@ export interface DeveloperLayoutFigureResult {
   assetRef: string;
   width: number;
   height: number;
-  /** mermaid 是 code，html 是 HTML 源码，AI 图是本地文件路径。 */
+  /** svg 是 SVG 源码，html 是 HTML 源码，AI 图是本地文件路径。 */
   source: string;
   elapsedMs: number;
 }
@@ -705,12 +707,14 @@ export interface YibiaoBridge {
     onStateChanged: (callback: (state: OfficialAccountState) => void) => () => void;
     sendEmailCode: (input: { email: string; purpose: OfficialEmailPurpose }) => Promise<boolean>;
     loginWithEmail: (input: OfficialEmailCredentials) => Promise<OfficialAccountState>;
+    logout: () => Promise<void>;
     bindEmail: (input: OfficialEmailCredentials) => Promise<OfficialAccountState>;
   };
   ai: {
     chat: (request: ChatCompletionRequest) => Promise<string>;
     requestJson: <TResult = unknown>(request: JsonCompletionRequest) => Promise<TResult>;
     testImageModel: (config: ClientConfig) => Promise<ImageModelTestResult>;
+    testJev: (input: { baseUrl: string; modelName: string; apiKey: string }) => Promise<void>;
     onHttpError: (callback: (event: AiHttpErrorPayload) => void) => () => void;
     /** 易标官方 API 返回余额不足时触发，由主窗口统一跳转充值。 */
     onBalanceInsufficient: (callback: () => void) => () => void;
@@ -757,7 +761,7 @@ export interface YibiaoBridge {
     renderPreview: (html: string, config: ExportFormatConfig) => Promise<{ key: string; bytes: Uint8Array; roles: string[] }>;
   };
   file: {
-    selectDuplicateCheckFiles: (options?: { multiple?: boolean; filePaths?: string[] }) => Promise<FileSelectionResult>;
+    selectDuplicateCheckFiles: (options?: { multiple?: boolean; filePaths?: string[]; title?: string }) => Promise<FileSelectionResult>;
     /** 暗标合规检查只接受单个 .docx。 */
     selectBlindCheckFile: (options?: { filePaths?: string[] }) => Promise<FileSelectionResult>;
     selectBlindCheckTenderFile: () => Promise<FileSelectionResult>;
@@ -797,6 +801,8 @@ export interface YibiaoBridge {
     deleteOtherMaterial: (recordId: string) => Promise<CredentialLibraryMutationResult>;
   };
   technicalPlan: {
+    activateAdjustment: () => Promise<{ success: boolean }>;
+    enableDocumentAdjustment: (payload?: { exportFailureId?: string }) => Promise<TechnicalPlanState>;
     loadState: () => Promise<TechnicalPlanState>;
     loadGenerationConfig: () => Promise<TechnicalPlanGenerationConfig>;
     saveGenerationConfig: (partial: Partial<TechnicalPlanGenerationConfig>) => Promise<TechnicalPlanGenerationConfig>;
@@ -818,7 +824,12 @@ export interface YibiaoBridge {
       markdown?: string;
     }>;
     removeOriginalPlanDocument: () => Promise<{ success: boolean; message?: string }>;
-    checkBidSections: () => Promise<{ hasMultiple: boolean; totalDeclared?: number | null }>;
+    importPricedBoqDocument: (filePaths?: string[]) => Promise<{
+      success: boolean;
+      message?: string;
+      markdown?: string;
+    }>;
+    removePricedBoqDocument: () => Promise<{ success: boolean; message?: string }>;
     selectBidSection: (selectedSection: DetectedBidSection) => Promise<{ success: boolean; message?: string; markdown: string }>;
     readTenderMarkdown: () => Promise<string>;
     readContentWord: (sectionId: string) => Promise<Uint8Array | null>;
@@ -826,8 +837,7 @@ export interface YibiaoBridge {
     previewBusinessChapterWord: (nodeId: string) => Promise<Uint8Array | null>;
     readTenderSourceMarkdown: (sourceId: string) => Promise<string>;
     updateStep: (step: TechnicalPlanStep) => Promise<void>;
-    saveBidAnalysisConfig: (payload: { mode: BidAnalysisMode; selectedTaskIds: string[]; bidSectionMode?: BidSectionMode }) => Promise<void>;
-    saveOutlineSelection: (payload: SaveOutlineSelectionRequest) => Promise<{ success: boolean }>;
+    saveBidAnalysisConfig: (payload: { mode: BidAnalysisMode; selectedTaskIds: string[]; bidSectionMode?: BidSectionMode; bidSectionAutoEnabled?: boolean }) => Promise<void>;
     saveOutline: (payload: SaveOutlineRequest) => Promise<Partial<TechnicalPlanState>>;
     saveGlobalFacts: (globalFacts: GlobalFactGroupState[]) => Promise<Partial<TechnicalPlanState>>;
     saveContentGenerationOptions: (options: ContentGenerationOptions) => Promise<Partial<TechnicalPlanState>>;
@@ -904,19 +914,22 @@ export interface YibiaoBridge {
   };
   tasks: {
     startBidSectionExtraction: (payload?: unknown) => Promise<unknown>;
-    startBidAnalysis: (payload: unknown) => Promise<unknown>;
+    startBidAnalysis: (payload: BidAnalysisStartRequest) => Promise<BidAnalysisLaunchResult>;
+    cancelPendingBidAnalysis: () => Promise<void>;
     startOutlineGeneration: (payload: unknown) => Promise<unknown>;
-    suppressOutlineSelectionAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
+    startOutlineNodeClassification: () => Promise<unknown>;
     confirmBusinessFillReview: (payload: { taskId: string } & BusinessFillReviewSubmission) => Promise<{ success: boolean }>;
     suppressBusinessFillReviewAutoConfirmation: (payload: { taskId: string }) => Promise<{ success: boolean }>;
     startBidTemplateExtraction: () => Promise<unknown>;
     startRulePageCompile: () => Promise<unknown>;
     startGlobalFactsGeneration: (payload: unknown) => Promise<unknown>;
     startContentGeneration: (payload: unknown) => Promise<unknown>;
+    startBidDocumentAdjustment: (payload: { requirement: string } | { sectionIds: string[]; requirement?: string } | { resume: true }) => Promise<unknown>;
     pauseContentGeneration: () => Promise<unknown>;
     startRejectionItemsExtraction: (payload: unknown) => Promise<unknown>;
     startRejectionCheck: (payload: unknown) => Promise<unknown>;
     startDuplicateAnalysis: (payload: unknown) => Promise<unknown>;
+    cancelDuplicateAnalysis: () => Promise<DuplicateCheckWorkspaceState>;
     /** aiReview：仅程序检查（false）或程序检查 + AI 复核（true）。 */
     startBlindCheck: (payload: { aiReview: boolean }) => Promise<unknown>;
     /** ai：仅程序修复（false）或程序修复 + AI 修复（true）。 */

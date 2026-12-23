@@ -1,23 +1,29 @@
 const crypto = require('node:crypto');
+const { shouldSkipDiagnosis } = require('./pi/piStallDiagnosis.cjs');
 const { runBidSectionExtractionTask } = require('./bidSectionExtractionTask.cjs');
+const { detectBidSectionMode } = require('./bidSectionModeDetection.cjs');
 const { runBidAnalysisTask } = require('./bidAnalysisTask.cjs');
-const { runContentGenerationTask, prepareContentGenerationStart } = require('./contentGenerationTask.cjs');
-const { runContentSectionRegenerationTask } = require('./contentSectionRegenerationTask.cjs');
+const { runContentGenerationTask, prepareContentGenerationStart, resolveGenerationMode } = require('./contentGenerationTask.cjs');
+const { createMaterialCatalog } = require('./materialCatalog.cjs');
+const { validateContentPreflight } = require('./preflightValidator.cjs');
+const orchestratorService = require('./orchestratorService.cjs');
 const { runGlobalFactsTaskV2 } = require('./globalFactsTaskV2.cjs');
 const { runOutlineGenerationTaskV2 } = require('./outlineGenerationTaskV2.cjs');
 const { runOutlineAdjustmentTask } = require('./outlineAdjustmentTask.cjs');
+const { runOutlineNodeClassificationTask } = require('./outlineNodeClassificationTask.cjs');
 const { runBidTemplateExtractionTask } = require('./bidTemplateExtractionTask.cjs');
-const { hasRulePageChapters, runRulePageCompileTask } = require('./rulePageCompileTask.cjs');
 const { runGlobalFactsAdjustmentTask } = require('./globalFactsAdjustmentTask.cjs');
 const {
   OUTLINE_AGENT_TASK_KEY,
   TEMPLATE_EXTRACTION_AGENT_TASK_KEY,
 } = require('./outlineGenerationAgentV2Config.cjs');
 const { GLOBAL_FACTS_AGENT_TASK_KEY } = require('./globalFactsAgentV2Config.cjs');
-const { ORIGINAL_RESTORATION_AGENT_TASK_KEY } = require('./originalPlanRestorationAgentConfig.cjs');
-const { BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY, RULE_PAGE_AGENT_TASK_KEY } = require('./businessTemplateFillAgentConfig.cjs');
-const { loadBusinessFillReview, editBusinessFillValues } = require('./businessTemplateFillTask.cjs');
-const { CONTENT_GENERATION_AGENT_TASK_KEY } = require('./contentGenerationAgent.cjs');
+const { CONTENT_TASK_KEY_PREFIX } = require('./contentTools/agentSessionRuntimeTool.cjs');
+const {
+  hasRulePageChapters,
+  loadBusinessFillReview,
+  editBusinessFillValues,
+} = require('./contentTools/openxmlBusinessTemplateTool.cjs');
 const { FEASIBILITY_OUTLINE_AGENT_TASK_KEY } = require('./feasibilityOutlineAgentConfig.cjs');
 const { runRejectionCheckTask, runRejectionItemsExtractionTask } = require('./rejectionCheckTask.cjs');
 const { runBlindCheckTask } = require('./blindCheckTask.cjs');
@@ -34,10 +40,17 @@ const {
 const { runFeasibilityOutlineTask } = require('./feasibilityOutlineTask.cjs');
 const { runFeasibilityOutlineAdjustmentTask } = require('./feasibilityOutlineAdjustmentTask.cjs');
 const { normalizeLogs } = require('./taskLogStore.cjs');
+const { runBidDocumentAdjustmentTask } = require('./bidDocumentAdjustmentTask.cjs');
+const { readExportFailure } = require('./bidDocumentExportFailure.cjs');
+const { isHtmlBodyMode } = require('./technicalPlanOutline.cjs');
 
 const taskDefinitions = {
+  'bid-document-adjustment': {
+    label: '投标文件AI调整', group: 'technical-plan', groupLabel: '技术方案',
+    step: 5, lockPolicy: 'group-exclusive', stateKey: 'technicalPlan', field: 'bidDocumentAdjustmentTask',
+  },
   'bid-section-extraction': {
-    label: '多标段识别',
+    label: '标段识别',
     group: 'technical-plan',
     groupLabel: '技术方案',
     step: 2,
@@ -71,6 +84,15 @@ const taskDefinitions = {
     lockPolicy: 'group-exclusive',
     stateKey: 'technicalPlan',
     field: 'outlineAdjustmentTask',
+  },
+  'outline-node-classification': {
+    label: '目录分类识别',
+    group: 'technical-plan',
+    groupLabel: '技术方案',
+    step: 3,
+    lockPolicy: 'group-exclusive',
+    stateKey: 'technicalPlan',
+    field: 'outlineNodeClassificationTask',
   },
   'bid-template-extraction': {
     label: '投标模版提取',
@@ -271,27 +293,6 @@ function copyPatchFields(target, source, fields) {
   }
 }
 
-// 提取技术方案流程中由用户选择或填写的任务参数，不包含生成结果和正文缓存。
-function createTechnicalPlanUserSettings(state = {}) {
-  const settings = {};
-  copyPatchFields(settings, state, [
-    'step',
-    'tenderFile',
-    'tenderFiles',
-    'originalPlanFile',
-    'bidAnalysisMode',
-    'bidAnalysisSelectedTaskIds',
-    'bidSectionMode',
-    'outlineMode',
-    'outlineExpansionMode',
-    'outlineWordControlOptions',
-    'outlineWordControlSnapshot',
-    'referenceKnowledgeDocumentIds',
-    'contentGenerationOptions',
-  ]);
-  return settings;
-}
-
 const INTERRUPTED_SECTION_ERROR = '上次生成被中断，请继续生成。';
 
 function clearOutlineContentByIds(items, interruptedIds) {
@@ -306,6 +307,14 @@ function clearOutlineContentByIds(items, interruptedIds) {
     }
     return nextItem;
   });
+}
+
+// 未成功或尚无确认字数的 HTML 正文/附表叶子仍待正文任务生成。
+function collectPendingSectionIds(technicalPlan, items = technicalPlan.outlineData?.outline || []) {
+  return items.flatMap(item => item.children?.length ? collectPendingSectionIds(technicalPlan, item.children)
+    : isHtmlBodyMode(item.content_mode)
+      && (technicalPlan.contentGenerationSections?.[item.id]?.status !== 'success'
+        || !Object.hasOwn(technicalPlan.contentGenerationRuntime?.section_words || {}, item.id)) ? [item.id] : []);
 }
 
 function normalizeInterruptedContentSections(technicalPlan) {
@@ -371,11 +380,136 @@ function createTask(type, payload) {
 // 依赖待检文档的暗标任务；从招标文件提取预设与待检文档无关，换文档时不取消。
 const BLIND_CHECK_DOCUMENT_TASK_TYPES = ['blind-check-run', 'blind-check-fix'];
 
-function createTaskService({ templateStore, aiService, agentService, autoConfirmationService, technicalPlanStore, rejectionCheckStore, duplicateCheckStore, blindCheckStore, feasibilityReportStore, knowledgeBaseService, duplicateCheckService, openXmlHelperService, credentialLibraryService }) {
+function createTaskService({ app, technicalPlanExport, templateStore, aiService, agentService, autoConfirmationService, technicalPlanStore, rejectionCheckStore, duplicateCheckStore, blindCheckStore, feasibilityReportStore, knowledgeBaseService, duplicateCheckService, openXmlHelperService, credentialLibraryService }) {
   const subscribers = new Set();
   const callbackSubscribers = new Set();
   const activeTasks = new Map();
   const activeTaskControls = new Map();
+  let exportOccupied = false;
+  let pendingBidAnalysis = null; // 多标段待选时保留本次解析请求，页面离开不影响。
+
+  // 正式导出与后台写任务双向互斥；内部转换复核不重复申请占用。
+  function beginTechnicalPlanExport() {
+    if (exportOccupied) throw new Error('投标文件正在导出');
+    const busy = [...activeTasks.values()].find(task => task.group === 'technical-plan' && isActiveTaskStatus(task.status));
+    if (busy || technicalPlanStore.loadTechnicalPlan().contentGenerationTask?.status === 'paused') {
+      throw new Error('当前投标任务未结束，请完成后再导出');
+    }
+    exportOccupied = true;
+    let released = false;
+    return () => { if (!released) { released = true; exportOccupied = false; } };
+  }
+
+  // 人工写入也使用同一互斥状态，不影响调整 runner 自己的 Store 提交。
+  function assertDocumentMutationIdle() {
+    if (exportOccupied || isActiveTaskStatus(activeTasks.get('bid-document-adjustment')?.status)) {
+      throw new Error('投标文件正在调整或导出，请完成后再操作');
+    }
+  }
+
+  function findBusyTechnicalPlanTask() {
+    return [...activeTasks.values()].find(task => task.group === 'technical-plan' && isActiveTaskStatus(task.status));
+  }
+
+  // 启用前正文须由正文任务完整生成：新增或未完成的小节仍交给正文会话增量生成。
+  function getDocumentAdjustmentEnableBlocker() {
+    if (exportOccupied) return '投标文件正在导出，请完成后再启用 AI 调整';
+    const busy = findBusyTechnicalPlanTask();
+    if (busy) return `${getTaskDefinition(busy.type).label}任务执行中，请等待完成`;
+    const plan = technicalPlanStore.loadTechnicalPlan();
+    if (!plan.outlineData?.outline?.length) return '当前没有可调整的投标文件';
+    if (plan.contentGenerationTask?.status !== 'success') return '请先完成正文生成，再启用 AI 调整';
+    if (collectPendingSectionIds(plan).length) return '有新增或未完成的小节，请先点击“继续生成正文”';
+    return '';
+  }
+
+  // 启用后正文任务不再运行，调整只受导出和其他技术方案任务互斥。
+  function getDocumentAdjustmentBlocker() {
+    if (!technicalPlanStore.isDocumentAdjustmentEnabled()) return '请先在正文页点击“AI调整”并确认启用';
+    if (exportOccupied) return '投标文件正在导出，请完成后再调整';
+    const busy = findBusyTechnicalPlanTask();
+    if (busy) return `${getTaskDefinition(busy.type).label}任务执行中，请等待完成`;
+    if (!technicalPlanStore.loadTechnicalPlan().outlineData?.outline?.length) return '当前没有可调整的投标文件';
+    return '';
+  }
+
+  // 正文页“重新编制”与调整后的自动重新编制共用；底层统一进入新调度器的 mode: 'rule-page-only' 单跑 cat:rule-page。
+  function startRulePageCompile(payload) {
+    const technicalPlan = technicalPlanStore.loadTechnicalPlan();
+    const contentStatus = technicalPlan.contentGenerationTask?.status;
+    if (isActiveTaskStatus(contentStatus) || contentStatus === 'paused') {
+      throw new Error('正文任务未结束，请完成或重置后再重新编制');
+    }
+    const catalog = createMaterialCatalog({
+      app,
+      workspaceStore: technicalPlanStore,
+      credentialLibraryService,
+      knowledgeBaseService,
+      templateStore,
+    });
+    const taskPayload = { ...(payload || {}), mode: 'rule-page-only' };
+    validateContentPreflight({
+      mode: 'rule-page-only',
+      payload: taskPayload,
+      plan: technicalPlan,
+      catalog,
+      workspaceStore: technicalPlanStore,
+      templateStore,
+      activeTasks: [...activeTasks.values()],
+      orchestratorService,
+    });
+    return startManagedTask('rule-page-compile', taskPayload, runContentGenerationTask, {}, {
+      primarySession: true,
+      beforeStart: () => {
+        agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+      },
+    });
+  }
+
+  // AI 调整改变目录结构后规则和页码已失效，调整结束后自动重新编制；启动失败保持待编制，可手动“重新编制”。
+  function recompileRulePageAfterAdjustment() {
+    const plan = technicalPlanStore.loadTechnicalPlan();
+    if (!plan.bidDocumentAdjustmentTask?.stats?.adjustment?.rule_page_recompile) return;
+    if (!hasRulePageChapters(technicalPlanStore, plan.outlineData?.outline)) return;
+    try {
+      startRulePageCompile();
+    } catch (error) {
+      console.error('[task-service] 调整后重新编制规则和页码启动失败:', error);
+    }
+  }
+
+  // 每条要求单独登记受管任务，底层持久 Session 持续复用。
+  function startBidDocumentAdjustment(payload) {
+    if (isActiveTaskStatus(activeTasks.get('bid-document-adjustment')?.status)) throw new Error('上一条调整要求正在处理中');
+    if (payload.resume) {
+      const previous = technicalPlanStore.readDocumentAdjustmentTask()?.stats?.adjustment;
+      if (!previous) throw new Error('没有可继续的调整任务');
+      payload = { origin: previous.origin, requirement: previous.requirement, sectionIds: previous.section_ids,
+        failureId: previous.failure_id, exportOptions: previous.export_options };
+    }
+    const blocker = getDocumentAdjustmentBlocker();
+    if (blocker) throw new Error(blocker);
+    return startManagedTask('bid-document-adjustment', payload, runBidDocumentAdjustmentTask, {}, {
+      primarySession: true, afterSettled: recompileRulePageAfterAdjustment,
+    });
+  }
+
+  // 用户确认后启用 AI 调整；导出失败时确认启用的同时开始修复这次失败。
+  function enableDocumentAdjustment({ exportFailureId } = {}) {
+    const blocker = getDocumentAdjustmentEnableBlocker();
+    if (blocker) throw new Error(blocker);
+    technicalPlanStore.enableDocumentAdjustment();
+    if (exportFailureId) {
+      const { snapshot } = readExportFailure(app, exportFailureId);
+      startBidDocumentAdjustment({ origin: 'export', failureId: exportFailureId,
+        exportOptions: {
+          exportFormat: snapshot.export_format,
+          exportTemplateScope: snapshot.export_template_scope,
+          unifyHeadingNumbering: snapshot.unify_heading_numbering,
+        } });
+    }
+    return technicalPlanStore.loadTechnicalPlan();
+  }
 
   function emit(task, snapshot) {
     const event = { task, ...snapshot };
@@ -391,6 +525,8 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
 
   function buildTechnicalPlanSnapshot(task, state = {}, eventPatch = {}) {
     const patch = { ...(eventPatch.technicalPlanPatch || {}) };
+    patch.bidDocumentAdjustmentTask = technicalPlanStore.readDocumentAdjustmentTask();
+    patch.documentAdjustmentEnabled = technicalPlanStore.isDocumentAdjustmentEnabled();
     const taskField = getTaskField(task.type);
     if (taskField) {
       patch[taskField] = task || state?.[taskField];
@@ -417,6 +553,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     if (task.type === 'bid-section-extraction') {
       copyPatchFields(patch, state, [
         'bidSectionMode',
+        'bidSectionAutoMode',
         'bidSections',
         'bidSectionExtractionStatus',
         'bidSectionExtractionError',
@@ -633,6 +770,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
   }
 
   function assertTaskCanStart(type, payload) {
+    if (getTaskDefinition(type).group === 'technical-plan' && exportOccupied) throw new Error('投标文件正在导出，请完成后再启动任务');
     const conflict = getActiveTaskConflict(type, payload);
     if (!conflict) {
       const definition = getTaskDefinition(type);
@@ -708,26 +846,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     return technicalPlanStore.loadTechnicalPlan();
   }
 
-  // 在 Agent 失败时采集父任务及其前置步骤的用户参数快照。
-  function createAgentUserTaskContext(type, definition, payload, currentTask) {
-    const workspaceState = loadWorkspaceState(definition) || {};
-    return {
-      managed_task: {
-        type,
-        label: definition.label || type,
-        group: definition.group || '',
-        group_label: definition.groupLabel || '',
-        step: definition.step,
-        state_key: definition.stateKey || '',
-        payload,
-        state: currentTask,
-      },
-      workflow_settings: definition.stateKey === 'technicalPlan'
-        ? createTechnicalPlanUserSettings(workspaceState)
-        : {},
-    };
-  }
-
   function startManagedTask(type, payload, runner, initialPartial = {}, startOptions = {}) {
     const existingTask = activeTasks.get(type);
     if (existingTask && isActiveTaskStatus(existingTask.status)) {
@@ -758,9 +876,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       queueScopeId,
       signal: abortController.signal,
       pauseRequested: false,
-      outlineSelectionWaiter: null,
-      outlineSelectionResult: null,
-      outlineSelectionAutoConfirmationId: null,
       businessFillReviewWaiter: null,
       businessFillReviewAutoConfirmationId: null,
       isPauseRequested() {
@@ -772,26 +887,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
           ? currentTask.logs
           : ['已请求暂停，正在等待当前 AI 请求完成。'];
         return checkpointTask({ status: 'pausing', pause_requested: true, logs: pausedLogs }).task;
-      },
-      waitForOutlineSelection() {
-        if (abortController.signal.aborted) {
-          throw abortController.signal.reason || new Error('目录生成任务已取消');
-        }
-        if (this.outlineSelectionResult) return Promise.resolve(this.outlineSelectionResult);
-        if (this.outlineSelectionWaiter) {
-          this.registerOutlineSelectionAutoConfirmation?.();
-          return this.outlineSelectionWaiter.promise;
-        }
-        let resolve;
-        let reject;
-        const promise = new Promise((resolvePromise, rejectPromise) => {
-          resolve = resolvePromise;
-          reject = rejectPromise;
-        });
-        promise.catch(() => undefined);
-        this.outlineSelectionWaiter = { promise, resolve, reject };
-        this.registerOutlineSelectionAutoConfirmation?.();
-        return promise;
       },
       // 商务模版字段值确认：signal 中止（暂停）时拒绝等待并注销自动确认，自动确认以 null 提交表示保留已存值。
       waitForBusinessFillReview({ signal, onAutoAnswerAtChange } = {}) {
@@ -852,10 +947,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       cancel(reason = '后台任务已取消') {
         const error = new Error(reason);
         error.code = 'TASK_CANCELLED';
-        this.outlineSelectionWaiter?.reject?.(error);
-        this.outlineSelectionWaiter = null;
-        autoConfirmationService.unregister(this.outlineSelectionAutoConfirmationId);
-        this.outlineSelectionAutoConfirmationId = null;
         this.releaseBusinessFillReview(error);
         if (!abortController.signal.aborted) abortController.abort(error);
       },
@@ -863,10 +954,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         return settledPromise;
       },
       dispose() {
-        this.outlineSelectionWaiter?.reject?.(new Error('目录生成任务已结束'));
-        this.outlineSelectionWaiter = null;
-        autoConfirmationService.unregister(this.outlineSelectionAutoConfirmationId);
-        this.outlineSelectionAutoConfirmationId = null;
         this.releaseBusinessFillReview(new Error('正文任务已结束'));
       },
     };
@@ -910,74 +997,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       return { task: nextTask };
     };
 
-    // 为一级目录默认选择注册自动确认，并把截止时间同步到任务状态。
-    taskControl.registerOutlineSelectionAutoConfirmation = () => {
-      if (type !== 'outline-generation' || taskControl.outlineSelectionAutoConfirmationId) return;
-      const selection = currentTask.stats?.outline_selection;
-      if (!selection?.items?.length || !selection.selected_ids?.length || selection.confirmed) return;
-      const confirmationId = `outline-selection:${currentTask.task_id}`;
-      const defaultItems = selection.items;
-      const defaultSelectedIds = selection.selected_ids;
-      taskControl.outlineSelectionAutoConfirmationId = confirmationId;
-      autoConfirmationService.register({
-        id: confirmationId,
-        submit: () => taskControl.confirmOutlineSelection({
-          taskId: currentTask.task_id,
-          items: defaultItems,
-          selectedIds: defaultSelectedIds,
-        }),
-        onStateChange: ({ auto_answer_at: autoAnswerAt }) => {
-          const currentSelection = currentTask.stats?.outline_selection;
-          if (!currentSelection || currentSelection.confirmed) return;
-          const nextSelection = { ...currentSelection };
-          if (autoAnswerAt) nextSelection.auto_answer_at = autoAnswerAt;
-          else delete nextSelection.auto_answer_at;
-          currentTask = checkpointTask({
-            stats: {
-              ...(currentTask.stats || {}),
-              outline_selection: nextSelection,
-            },
-          }).task;
-        },
-      });
-    };
-
-    taskControl.confirmOutlineSelection = (request = {}) => {
-      if (type !== 'outline-generation' || request.taskId !== currentTask.task_id) {
-        throw new Error('一级目录生成结果已变化，请重新打开后再选择');
-      }
-      const waiter = taskControl.outlineSelectionWaiter;
-      if (!waiter) throw new Error('当前目录任务不在一级目录确认阶段');
-      const items = Array.isArray(request.items) ? request.items : [];
-      const selectedIds = Array.isArray(request.selectedIds) ? request.selectedIds : [];
-      autoConfirmationService.unregister(taskControl.outlineSelectionAutoConfirmationId);
-      taskControl.outlineSelectionAutoConfirmationId = null;
-      const checkpoint = checkpointTask({
-        stats: {
-          ...(currentTask.stats || {}),
-          outline_selection: {
-            items,
-            selected_ids: selectedIds,
-            confirmed: true,
-          },
-        },
-      });
-      currentTask = checkpoint.task;
-      taskControl.outlineSelectionWaiter = null;
-      taskControl.outlineSelectionResult = { items, selectedIds };
-      waiter.resolve(taskControl.outlineSelectionResult);
-      return { success: true };
-    };
-
-    // 用户修改一级目录草稿后停止当前确认项的自动提交。
-    taskControl.suppressOutlineSelectionAutoConfirmation = (request = {}) => {
-      if (type !== 'outline-generation' || request.taskId !== currentTask.task_id) {
-        return { success: true };
-      }
-      autoConfirmationService.suppress(taskControl.outlineSelectionAutoConfirmationId);
-      return { success: true };
-    };
-
     const previousState = loadWorkspaceState(definition) || {};
     const initialState = startOptions.skipInitialStateUpdate
       ? previousState
@@ -986,9 +1005,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       updateWorkspaceStateWithoutReload(definition, initialState);
     }
     emit(currentTask, buildSnapshot(definition, initialState, currentTask));
-    if (startOptions.restoreOutlineSelectionWaiter) {
-      taskControl.waitForOutlineSelection();
-    }
 
     const runnerWorkspaceStore = definition.stateKey === 'technicalPlan'
       ? technicalPlanStore
@@ -1000,27 +1016,61 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
             ? blindCheckStore
             : duplicateCheckStore;
     const runnerAiService = aiService?.withQueueScope ? aiService.withQueueScope(queueScopeId, taskControl.signal) : aiService;
-    const agentTaskContextProvider = () => createAgentUserTaskContext(type, definition, payload, currentTask);
-    const runnerAgentService = agentService.bindTaskContext(
-      agentTaskContextProvider,
-      {
-        queueScopeId,
-        signal: taskControl.signal,
-        primary_session: startOptions.primarySession === true,
+    const runnerAgentService = agentService.bindTaskContext({
+      queueScopeId,
+      signal: taskControl.signal,
+      primary_session: startOptions.primarySession === true,
+    });
+    const runnerOrdinaryAgentService = agentService.bindTaskContext({
+      queueScopeId,
+      signal: taskControl.signal,
+    });
+    // 任务级通用诊断助手：可重试步骤调用 runStep，冒泡到顶层的未诊断异常仅生成明确中文说明。
+    const diagnose = {
+      runStep: (stepOptions = {}) => runnerOrdinaryAgentService.runStepWithDiagnosis({
+        ...stepOptions,
+        signal: stepOptions.signal ? AbortSignal.any([taskControl.signal, stepOptions.signal]) : taskControl.signal,
+      }),
+      diagnoseFailure: (diagOptions = {}) => runnerOrdinaryAgentService.diagnoseFailure({
+        ...diagOptions,
+        signal: diagOptions.signal ? AbortSignal.any([taskControl.signal, diagOptions.signal]) : taskControl.signal,
+      }),
+      explainFatal: async (error, context = {}) => {
+        // 导出修复沿用独立授权和验收，不重复接管。
+        if (type === 'bid-document-adjustment' || shouldSkipDiagnosis(error, taskControl.signal)) return error;
+        try {
+          const outcome = await runnerOrdinaryAgentService.diagnoseFailure({
+            mode: 'program_failure',
+            title: context.title || definition.label || type,
+            stage: context.stage || '',
+            error,
+            extraSummary: context.extraSummary || '',
+            readOnlyPaths: context.readOnlyPaths || [],
+            editableFiles: [],
+            allowGuide: false,
+            allowRetry: false,
+            maxAttempts: 1,
+            signal: taskControl.signal,
+            notify: message => {
+              const nextLogs = [...(currentTask.logs || []), message];
+              updateTask({ status: 'running', logs: nextLogs });
+            },
+          });
+          return outcome.error || error;
+        } catch {
+          return error;
+        }
       },
-    );
-    const runnerOrdinaryAgentService = agentService.bindTaskContext(
-      agentTaskContextProvider,
-      {
-        queueScopeId,
-        signal: taskControl.signal,
-      },
-    );
-    runner({ templateStore, aiService: runnerAiService, agentService: runnerAgentService, ordinaryAgentService: runnerOrdinaryAgentService, workspaceStore: runnerWorkspaceStore, knowledgeBaseService, openXmlHelperService, credentialLibraryService, updateTask, checkpointTask, payload, taskControl, previousState }).catch((error) => {
+    };
+    runner({ app, technicalPlanExport, templateStore, aiService: runnerAiService, agentService: runnerAgentService, ordinaryAgentService: runnerOrdinaryAgentService, workspaceStore: runnerWorkspaceStore, knowledgeBaseService, openXmlHelperService, credentialLibraryService, updateTask, checkpointTask, payload, taskControl, previousState, diagnose }).catch(async (error) => {
       if (!taskControl.signal.aborted) {
-        checkpointTask({ status: 'error', error: error.message || '任务执行失败' });
+        const finalError = await diagnose.explainFatal(error);
+        if (!taskControl.signal.aborted) {
+          checkpointTask({ status: 'error', error: finalError?.message || '任务执行失败' });
+        }
       }
     }).finally(() => {
+      const aborted = taskControl.signal.aborted;
       taskControl.dispose();
       if (aiService?.resumeQueueScope) {
         aiService.resumeQueueScope(queueScopeId);
@@ -1028,13 +1078,16 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       if (activeTasks.get(type) === currentTask) activeTasks.delete(type);
       if (activeTaskControls.get(type) === taskControl) activeTaskControls.delete(type);
       resolveSettled();
+      // 后续任务在本任务移出活动列表后启动；取消（如重置）时不衔接。
+      if (!aborted) startOptions.afterSettled?.();
     });
 
     return currentTask;
   }
 
-  // 取消技术方案任务并等待退出，避免清空下游后旧任务继续提交 checkpoint。
+  // 取消技术方案任务并等待退出；替换原文或全流程重置也清除待选段解析。
   async function cancelTechnicalPlanTasks(reason, taskTypes) {
+    if (exportOccupied) throw new Error('投标文件正在导出，请完成后再操作');
     const typeFilter = Array.isArray(taskTypes) && taskTypes.length ? new Set(taskTypes) : null;
     const controls = [];
     for (const [type, task] of activeTasks.entries()) {
@@ -1046,6 +1099,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       control.cancel(reason);
     }
     await Promise.all(controls.map((control) => control.waitForSettlement()));
+    if (!typeFilter) pendingBidAnalysis = null;
   }
 
   // 取消废标检查任务并等待退出，避免清空下游后旧任务继续提交 checkpoint。
@@ -1061,6 +1115,67 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       control.cancel(reason);
     }
     await Promise.all(controls.map((control) => control.waitForSettlement()));
+  }
+
+  // 取消标书查重任务并等待工作进程退出，避免取消、重置或换文件后旧结果继续落库。
+  async function cancelDuplicateCheckTasks(reason, taskTypes) {
+    const typeFilter = Array.isArray(taskTypes) && taskTypes.length ? new Set(taskTypes) : null;
+    const controls = [];
+    for (const [type, task] of activeTasks.entries()) {
+      const control = activeTaskControls.get(type);
+      if (getTaskDefinition(type).group !== 'duplicate-check' || !isActiveTaskStatus(task.status) || !control?.cancel) continue;
+      if (typeFilter && !typeFilter.has(type)) continue;
+      controls.push(control);
+      control.cancel(reason);
+    }
+    await Promise.all(controls.map((control) => control.waitForSettlement()));
+    return controls.length;
+  }
+
+  // 用户主动取消标书查重：终止工作进程并将未完成维度收口为终止状态，仅局部写入变更字段。
+  async function cancelDuplicateAnalysis() {
+    const message = '已取消标书查重分析';
+    const cancelledCount = await cancelDuplicateCheckTasks(message);
+    const state = duplicateCheckStore.loadDuplicateCheck() || {};
+    if (!cancelledCount && state.analysisTask?.status !== 'running') {
+      return state;
+    }
+    const timestamp = now();
+    const buildCancelledSectionPatch = (analysis) => {
+      if (!analysis || (analysis.status !== 'running' && analysis.status !== 'pending')) return undefined;
+      const next = {
+        status: 'error',
+        message,
+        updated_at: timestamp,
+        ...(analysis.signature ? { signature: analysis.signature } : {}),
+      };
+      if (analysis.contentExtraction && (analysis.contentExtraction.status === 'running' || analysis.contentExtraction.status === 'pending')) {
+        next.contentExtraction = { ...analysis.contentExtraction, status: 'error' };
+      }
+      if (analysis.metadataExtraction && (analysis.metadataExtraction.status === 'running' || analysis.metadataExtraction.status === 'pending')) {
+        next.metadataExtraction = { ...analysis.metadataExtraction, status: 'error' };
+      }
+      if (analysis.extraction && (analysis.extraction.status === 'running' || analysis.extraction.status === 'pending')) {
+        next.extraction = { ...analysis.extraction, status: 'error' };
+      }
+      return next;
+    };
+    const cancelledTask = state.analysisTask?.status === 'running'
+      ? { ...state.analysisTask, status: 'error', error: message, logs: [message], updated_at: timestamp }
+      : undefined;
+    const partial = {};
+    if (cancelledTask) partial.analysisTask = cancelledTask;
+    for (const field of ['metadataAnalysis', 'outlineAnalysis', 'contentAnalysis', 'imageAnalysis']) {
+      const sectionPatch = buildCancelledSectionPatch(state[field]);
+      if (sectionPatch) partial[field] = sectionPatch;
+    }
+    if (Object.keys(partial).length) {
+      duplicateCheckStore.updateDuplicateCheckWithoutReload(partial);
+    }
+    if (cancelledTask) {
+      emit(cancelledTask, { duplicateCheckPatch: partial });
+    }
+    return duplicateCheckStore.loadDuplicateCheck();
   }
 
   // 取消暗标检查任务并等待助手进程退出，再替换或清空待检文档；taskTypes 为空时取消整组。
@@ -1149,7 +1264,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       return;
     }
 
-    const agentState = outlineTask.stats?.agent || {};
     let persistentTask = null;
     let templatePersistentTask = null;
     try {
@@ -1158,28 +1272,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     try {
       templatePersistentTask = agentService.loadPersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
     } catch {}
-    const recoverableWaiting = persistentTask?.state?.run_id === outlineTask.task_id
-      && persistentTask.state.status === 'waiting-outline-selection'
-      && persistentTask.state.phase === 'outline-selection'
-      && persistentTask.state.agent_connection === 'idle'
-      && Boolean(persistentTask.state.session_file)
-      && agentService.hasPersistentTaskSession(OUTLINE_AGENT_TASK_KEY)
-      && Boolean(outlineTask.stats?.outline_selection?.items?.length)
-      && outlineTask.stats.outline_selection.confirmed !== true;
-    if (recoverableWaiting) {
-      startManagedTask('outline-generation', {
-        ...(agentState.resume_payload || {}),
-        agent_resume: {
-          phase: 'outline-selection',
-        },
-      }, runOutlineGenerationTaskV2, {}, {
-        existingTask: outlineTask,
-        skipInitialStateUpdate: true,
-        restoreOutlineSelectionWaiter: true,
-        primarySession: agentService.isPrimarySession({ task_key: OUTLINE_AGENT_TASK_KEY }),
-      });
-      return;
-    }
 
     const message = '上次目录生成未完成，请重新生成目录。';
     if (persistentTask) {
@@ -1202,7 +1294,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     }
     try { technicalPlanStore.clearBidTemplate(); } catch {}
     const recoveredStats = { ...(outlineTask.stats || {}) };
-    delete recoveredStats.outline_selection;
     if (recoveredStats.agent) {
       recoveredStats.agent = {
         ...recoveredStats.agent,
@@ -1280,6 +1371,32 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     const partial = { bidTemplateExtractionTask: recoveredTask };
     technicalPlanStore.updateTechnicalPlanWithoutReload(partial);
     emit(recoveredTask, buildSnapshot(getTaskDefinition('bid-template-extraction'), partial, recoveredTask));
+  }
+
+  // 恢复应用重启前中断的目录待分类节点自动识别任务。
+  function recoverInterruptedOutlineNodeClassificationTask(technicalPlan) {
+    if (activeTasks.has('outline-node-classification')) {
+      return;
+    }
+
+    const classificationTask = technicalPlan.outlineNodeClassificationTask;
+    if (!isActiveTaskStatus(classificationTask?.status)) {
+      return;
+    }
+
+    const message = '上次目录分类识别未完成，请重新点击下一步。';
+    const recoveredTask = {
+      ...classificationTask,
+      status: 'error',
+      progress: Math.max(0, Math.min(99, Number(classificationTask.progress || 0) || 0)),
+      pause_requested: false,
+      error: message,
+      logs: [...(Array.isArray(classificationTask.logs) ? classificationTask.logs : []), message],
+      updated_at: now(),
+    };
+    const partial = { outlineNodeClassificationTask: recoveredTask };
+    technicalPlanStore.updateTechnicalPlanWithoutReload(partial);
+    emit(recoveredTask, buildSnapshot(getTaskDefinition('outline-node-classification'), partial, recoveredTask));
   }
 
   // 重新编制中断后记为失败，编制状态记为中断，正文页可再次重新编制。
@@ -1386,7 +1503,8 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       return;
     }
 
-    const message = '上次多标段识别未完成，请重新识别';
+    const detectingMode = extractionTask.stats?.bid_section_stage === 'detection';
+    const message = detectingMode ? '上次自动识别标段未完成，请重试' : '上次多标段识别未完成，请重新识别';
     const recoveredTask = {
       ...extractionTask,
       status: 'error',
@@ -1398,8 +1516,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     };
     const partial = {
       bidSectionExtractionTask: recoveredTask,
-      bidSectionExtractionStatus: 'error',
-      bidSectionExtractionError: message,
+      ...(detectingMode ? {} : { bidSectionExtractionStatus: 'error', bidSectionExtractionError: message }),
     };
     technicalPlanStore.updateTechnicalPlanWithoutReload(partial);
     emit(recoveredTask, buildSnapshot(getTaskDefinition('bid-section-extraction'), partial, recoveredTask));
@@ -1603,6 +1720,13 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
   }
 
   const technicalPlanRecoveryState = technicalPlanStore.loadTechnicalPlan() || {};
+  if (isActiveTaskStatus(technicalPlanRecoveryState.bidDocumentAdjustmentTask?.status)) {
+    technicalPlanStore.updateTechnicalPlanWithoutReload({ bidDocumentAdjustmentTask: {
+      ...technicalPlanRecoveryState.bidDocumentAdjustmentTask, status: 'error',
+      error: '上次投标文件调整已中断，已保存的内容保留，可在 AI 对话中继续。',
+      updated_at: now(),
+    } });
+  }
   const rejectionCheckRecoveryState = rejectionCheckStore.loadRejectionCheck() || {};
   const duplicateCheckRecoveryState = duplicateCheckStore.loadDuplicateCheck() || {};
   const feasibilityReportRecoveryState = feasibilityReportStore?.loadFeasibilityReport?.() || {};
@@ -1611,6 +1735,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
   recoverInterruptedBidAnalysisTask(technicalPlanRecoveryState);
   recoverInterruptedOutlineGenerationTask(technicalPlanRecoveryState);
   recoverInterruptedOutlineAdjustmentTask(technicalPlanRecoveryState);
+  recoverInterruptedOutlineNodeClassificationTask(technicalPlanRecoveryState);
   recoverInterruptedBidTemplateExtractionTask(technicalPlanRecoveryState);
   recoverInterruptedRulePageCompileTask(technicalPlanRecoveryState);
   recoverInterruptedContentGenerationTask(technicalPlanRecoveryState);
@@ -1623,36 +1748,110 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
   recoverInterruptedBlindCheckExtractionTask(blindCheckRecoveryState);
   recoverInterruptedFeasibilityTasks(feasibilityReportRecoveryState);
 
+  // 判断缓存清单及已选范围是否可直接用于本次解析。
+  function getBidSectionReadiness(plan) {
+    const listReady = plan.bidSectionExtractionStatus === 'success' && plan.bidSections.length >= 2;
+    const selected = plan.tenderFile.selectedSectionId;
+    const selectionReady = listReady && Boolean(plan.tenderFile.selectedSectionTitle)
+      && plan.bidSections.some((section) => section.id === selected);
+    return { listReady, selectionReady };
+  }
+
+  // 同一个受管任务准备解析范围；等释放任务锁后再解析或等待选段。
+  function startBidSectionPreparation(payload, originalHash) {
+    let preparedMode;
+    return startManagedTask('bid-section-extraction', payload, async (context) => {
+      const { previousState: plan, workspaceStore, aiService: scopedAiService, checkpointTask, taskControl } = context;
+      let mode = plan.bidSectionAutoEnabled ? plan.bidSectionAutoMode : plan.bidSectionMode;
+      const logs = [];
+      const stats = { bid_section_stage: 'detection' };
+      if (mode === null) {
+        logs.push('正在自动识别单标段或多标段。');
+        checkpointTask({ progress: 5, stats, logs });
+        const markdown = workspaceStore.readOriginalTenderMarkdown().trim();
+        if (!markdown) throw new Error('原始招标文件内容为空，请重新上传');
+        mode = await detectBidSectionMode(markdown, scopedAiService, taskControl.signal);
+        logs.push(mode === 'single' ? '已识别为单标段。' : '已识别为多标段。');
+        checkpointTask({ progress: 30, logs }, { bidSectionAutoMode: mode });
+      }
+
+      preparedMode = mode;
+      const { listReady } = getBidSectionReadiness(plan);
+      if (mode === 'multiple' && (plan.bidSectionMode !== mode || !listReady)) {
+        await runBidSectionExtractionTask(context);
+        return;
+      }
+
+      let eventPatch;
+      if (plan.bidSectionMode !== mode) {
+        workspaceStore.saveGenerationConfig({ bidSectionMode: mode });
+        eventPatch = { technicalPlanPatch: workspaceStore.loadTechnicalPlan() };
+      }
+      checkpointTask({ status: 'success', progress: 100, stats, logs }, {}, eventPatch);
+    }, {}, {
+      afterSettled() {
+        // 标段提取会自行记录失败，不能仅凭 runner 返回判断识别成功。
+        const plan = technicalPlanStore.loadTechnicalPlan();
+        if (plan.bidSectionExtractionTask?.status !== 'success' || plan.tenderFile?.originalContentHash !== originalHash
+          || plan.bidSectionMode !== preparedMode || (plan.bidSectionAutoEnabled && plan.bidSectionAutoMode !== preparedMode)) return;
+        if (preparedMode === 'multiple' && !getBidSectionReadiness(plan).selectionReady) {
+          pendingBidAnalysis = { payload, originalHash };
+        } else {
+          startManagedTask('bid-analysis', payload, runBidAnalysisTask);
+        }
+      },
+    });
+  }
+
   return {
+    beginTechnicalPlanExport,
+    assertDocumentMutationIdle,
+    getDocumentAdjustmentEnableBlocker,
+    getDocumentAdjustmentBlocker,
+    startBidDocumentAdjustment,
+    enableDocumentAdjustment,
     subscribe,
     subscribeCallback,
+    // 单独提取标段只更新清单，不启动招标解析。
     startBidSectionExtraction(payload) {
-      return startManagedTask('bid-section-extraction', payload, runBidSectionExtractionTask, {
-        bidSectionMode: 'multiple',
-        bidSections: [],
-        bidSectionExtractionStatus: 'running',
-        bidSectionExtractionError: undefined,
-        bidAnalysisTask: undefined,
-        bidAnalysisTasks: {},
-        bidAnalysisProgress: 0,
-        projectOverview: '',
-        techRequirements: '',
-        outlineData: null,
-        outlineWordControlSnapshot: undefined,
-        outlineGenerationTask: undefined,
-        outlineAdjustmentTask: undefined,
-        bidTemplateExtractionTask: undefined,
-        globalFactsTask: undefined,
-        globalFactsAdjustmentTask: undefined,
-        globalFacts: [],
-        contentGenerationTask: undefined,
-        contentGenerationSections: {},
-        contentGenerationPlans: {},
-        contentGenerationRuntime: undefined,
-      });
+      const task = startManagedTask('bid-section-extraction', payload, runBidSectionExtractionTask);
+      pendingBidAnalysis = null;
+      return task;
     },
+    // 对解析请求统一准备范围；已有选择可直接解析，待选时不占任务锁。
     startBidAnalysis(payload) {
-      return startManagedTask('bid-analysis', payload, runBidAnalysisTask);
+      const plan = technicalPlanStore.loadTechnicalPlan();
+      if (!plan.tenderFile) throw new Error('请先上传招标文件，再开始解析');
+      const { originalContentHash: originalHash } = plan.tenderFile;
+      const mode = plan.bidSectionAutoEnabled ? plan.bidSectionAutoMode : plan.bidSectionMode;
+      const { listReady, selectionReady } = getBidSectionReadiness(plan);
+      const preparing = mode !== plan.bidSectionMode || (mode === 'multiple' && !listReady);
+      if (!preparing && mode === 'multiple' && !selectionReady) {
+        pendingBidAnalysis = { payload, originalHash };
+        return { phase: 'waiting-selection' };
+      }
+      const task = preparing
+        ? startBidSectionPreparation(payload, originalHash)
+        : startManagedTask('bid-analysis', payload, runBidAnalysisTask);
+      pendingBidAnalysis = null;
+      return { phase: preparing ? 'preparing' : 'analysis-started', taskId: task.task_id };
+    },
+    // 保存投标范围后取走同一份原请求，重复确认不会再启动解析。
+    selectBidSection(section) {
+      assertDocumentMutationIdle();
+      const result = technicalPlanStore.selectBidSection(section);
+      if (pendingBidAnalysis) {
+        const { payload, originalHash } = pendingBidAnalysis;
+        pendingBidAnalysis = null;
+        if (technicalPlanStore.loadTechnicalPlan().tenderFile?.originalContentHash === originalHash) {
+          startManagedTask('bid-analysis', payload, runBidAnalysisTask);
+        }
+      }
+      return result;
+    },
+    // 只有显式放弃选段才取消待续接请求，切页不取消。
+    cancelPendingBidAnalysis() {
+      pendingBidAnalysis = null;
     },
     // 生成范围、原方案目录方式、字数和参考知识库只读第 2 步已保存的生成设置，启动时不回写。
     startOutlineGeneration(payload) {
@@ -1661,6 +1860,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         outlineData: null,
         outlineWordControlSnapshot: undefined,
         outlineAdjustmentTask: undefined,
+        outlineNodeClassificationTask: undefined,
         bidTemplateExtractionTask: undefined,
         globalFactsTask: undefined,
         globalFactsAdjustmentTask: undefined,
@@ -1669,15 +1869,15 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         contentGenerationSections: {},
         contentGenerationPlans: {},
         contentGenerationRuntime: undefined,
+        bidDocumentAdjustmentTask: undefined,
       }, {
         primarySession: true,
         beforeStart: () => {
+          technicalPlanStore.clearDocumentAdjustment();
           agentService.deletePersistentTask(OUTLINE_AGENT_TASK_KEY);
           agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
-          agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
-          agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-          agentService.deletePersistentTask(BUSINESS_TEMPLATE_FILL_AGENT_TASK_KEY);
-          agentService.deletePersistentTask(RULE_PAGE_AGENT_TASK_KEY);
+          technicalPlanStore.clearContentPersistentTasks();
+          technicalPlanStore.clearContentBodyDir();
           technicalPlanStore.clearBidTemplate();
         },
       });
@@ -1687,24 +1887,33 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         primarySession: agentService.isPrimarySession({ task_key: OUTLINE_AGENT_TASK_KEY }),
       });
     },
-    // 目录变更后按当前目录重新提取投标模版（新会话，不依赖目录会话）；先清空旧模版，避免旧产物让提取校验误判完成。
+    // 离开目录页前自动对所有待分类叶子节点执行分类识别。
+    startOutlineNodeClassification(payload) {
+      if (technicalPlanStore.isDocumentAdjustmentEnabled()) {
+        throw new Error('已启用 AI 调整，目录修改请通过 AI 调整完成；如需手动调整，请先重置正文阶段');
+      }
+      return startManagedTask('outline-node-classification', payload, runOutlineNodeClassificationTask);
+    },
+    // 目录变更后按当前目录重新提取投标模版（新会话，不依赖目录会话）；先清空旧模版及既有商务/规则结果，避免旧产物干扰。
     startBidTemplateExtraction(payload) {
+      // 启用 AI 调整后正文任务不再运行，重新提取会使商务填写无法补齐。
+      if (technicalPlanStore.isDocumentAdjustmentEnabled()) {
+        throw new Error('已启用 AI 调整，不能重新提取商务模版；如需重新提取，请先重置正文阶段');
+      }
+      if (activeTasks.has('content-generation') || technicalPlanStore.loadTechnicalPlan()?.contentGenerationTask?.status === 'paused') {
+        throw new Error('正文生成任务正在运行或暂停中，请结束后再重新提取投标模版');
+      }
       return startManagedTask('bid-template-extraction', payload, runBidTemplateExtractionTask, {}, {
         primarySession: true,
         beforeStart: () => {
           agentService.deletePersistentTask(TEMPLATE_EXTRACTION_AGENT_TASK_KEY);
-          technicalPlanStore.clearBidTemplate();
+          agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:template-fill`);
+          agentService.deletePersistentTask(`${CONTENT_TASK_KEY_PREFIX}cat:rule-page`);
+          technicalPlanStore.resetBidTemplateAndBusinessState();
         },
       });
     },
-    // 正文页“重新编制”：单独运行规则和页码编制；正文任务运行或暂停时不允许，避免与正文副流程同时写模版。
-    startRulePageCompile(payload) {
-      const contentStatus = technicalPlanStore.loadTechnicalPlan().contentGenerationTask?.status;
-      if (isActiveTaskStatus(contentStatus) || contentStatus === 'paused') {
-        throw new Error('正文任务未结束，请完成或重置后再重新编制');
-      }
-      return startManagedTask('rule-page-compile', payload, runRulePageCompileTask, {}, { primarySession: true });
-    },
+    startRulePageCompile,
     startGlobalFactsGeneration(payload) {
       return startManagedTask('global-facts-generation', payload, runGlobalFactsTaskV2, {
         invalidateContentGeneration: true,
@@ -1724,68 +1933,62 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         primarySession: agentService.isPrimarySession({ task_key: GLOBAL_FACTS_AGENT_TASK_KEY }),
       });
     },
-    // 正文生成、单节修改和导出修复共用任务管理，修复不重置生成状态。
+    // 正文生成、增量生成、暂停继续、失败重试与单节修改统一经过前置校验器进入规划调度器。
     startContentGeneration(payload) {
       const technicalPlan = technicalPlanStore.loadTechnicalPlan();
-      const runtime = technicalPlan.contentGenerationRuntime || {};
-      const continuingRepair = Boolean((payload?.resume || payload?.retryFailedSections || payload?.retry_failed_sections)
-        && runtime.phase === 'export-repair');
-      if (payload?.exportRepair || continuingRepair) {
-        if (isActiveTaskStatus(activeTasks.get('content-generation')?.status)) {
-          throw new Error('当前正文任务正在执行，请等待完成后再导出');
-        }
-        return startManagedTask('content-generation', payload, runContentGenerationTask, {
-          contentGenerationRuntime: {
-            ...runtime, phase: 'export-repair', target_item_id: '',
-            regenerate_requirement: payload.exportRepair || runtime.regenerate_requirement,
-          },
-        }, { primarySession: true });
-      }
-      if (!technicalPlan.outlineWordControlSnapshot) {
-        throw new Error('当前目录没有字数控制生效快照，请重新生成目录');
-      }
-      const taskPayload = payload?.developerRestart ? { ...payload, regenerate: true } : payload;
-      const sectionRegeneration = !taskPayload?.developerRestart && Boolean(taskPayload?.targetItemId
-        || ((taskPayload?.resume || taskPayload?.retryFailedSections || taskPayload?.retry_failed_sections)
-          && technicalPlan.contentGenerationRuntime?.target_item_id));
-      if (sectionRegeneration && isActiveTaskStatus(activeTasks.get('content-generation')?.status)) {
-        throw new Error('当前正文任务正在执行，请等待完成后再修改小节');
-      }
-      const continuing = taskPayload?.resume || [
-        'retryContentCorrection', 'retry_content_correction', 'retryFailedSections', 'retry_failed_sections',
-      ].some(field => taskPayload?.[field]);
-      // 普通生成没有待办时直接返回已有结果，避免 beforeStart 删除产物会话。
-      function hasPendingSections(items) {
-        return items.some(item => item.children?.length ? hasPendingSections(item.children)
-          : item.content_mode === 'ai-generate'
-            && (technicalPlan.contentGenerationSections?.[item.id]?.status !== 'success'
-              || !Object.hasOwn(technicalPlan.contentGenerationRuntime?.section_words || {}, item.id)));
-      }
-      // 商务模版尚未填写完成、规则和页码尚未编制时同样需要启动，由正文任务按需只执行副 Agent。
+      const taskPayload = payload?.developerRestart ? { ...payload, regenerate: true } : (payload || {});
+      const mode = resolveGenerationMode(taskPayload, technicalPlan.contentGenerationRuntime);
+      const continuing = Boolean(
+        taskPayload.resume
+        || taskPayload.retryContentCorrection
+        || taskPayload.retry_content_correction
+        || taskPayload.retryFailedSections
+        || taskPayload.retry_failed_sections,
+      );
+      const catalog = createMaterialCatalog({
+        app,
+        workspaceStore: technicalPlanStore,
+        credentialLibraryService,
+        knowledgeBaseService,
+        templateStore,
+      });
+      validateContentPreflight({
+        mode,
+        payload: taskPayload,
+        plan: technicalPlan,
+        catalog,
+        workspaceStore: technicalPlanStore,
+        templateStore,
+        activeTasks: [...activeTasks.values()],
+        orchestratorService,
+      });
+      const pendingSectionIds = collectPendingSectionIds(technicalPlan);
       const businessFillPending = technicalPlanStore.hasBidTemplate()
         && technicalPlan.contentGenerationRuntime?.business_fill?.phase !== 'completed';
       const rulePagePending = hasRulePageChapters(technicalPlanStore, technicalPlan.outlineData?.outline)
         && technicalPlan.contentGenerationRuntime?.rule_page?.phase !== 'completed';
-      if (!sectionRegeneration && !continuing && !taskPayload?.regenerate
+      // 普通生成没有待办时直接返回已有结果，避免 beforeStart 删除产物会话。
+      if (mode === 'normal' && !continuing && !taskPayload.regenerate
         && technicalPlan.contentGenerationTask?.status === 'success'
         && !businessFillPending
         && !rulePagePending
-        && !hasPendingSections(technicalPlan.outlineData?.outline || [])) {
+        && !pendingSectionIds.length) {
         const task = technicalPlan.contentGenerationTask;
         emit(task, { technicalPlanPatch: technicalPlan });
         return task;
       }
-      const initialState = sectionRegeneration || continuing
+      const initialState = mode === 'single-section' || continuing
         ? { contentGenerationRuntime: { ...technicalPlan.contentGenerationRuntime, generation_started: true } }
         : prepareContentGenerationStart(technicalPlan, taskPayload);
-      return startManagedTask('content-generation', taskPayload, sectionRegeneration ? runContentSectionRegenerationTask : runContentGenerationTask, initialState, {
+      return startManagedTask('content-generation', taskPayload, runContentGenerationTask, initialState, {
         primarySession: true,
         beforeStart: () => {
-          if (sectionRegeneration) return;
-          // 只有明确全文重生才删除正文会话；局部新增继续使用原 Session。
-          if (!continuing && taskPayload?.regenerate) agentService.deletePersistentTask(CONTENT_GENERATION_AGENT_TASK_KEY);
-          if (technicalPlan.originalPlanFile?.markdownPath && !continuing) {
-            agentService.deletePersistentTask(ORIGINAL_RESTORATION_AGENT_TASK_KEY);
+          if (mode === 'single-section') return;
+          // 只有明确全文重生才删除正文全部持久会话、共享目录并退出 AI 调整；局部新增保留既有会话与产物。
+          if (!continuing && taskPayload.regenerate) {
+            technicalPlanStore.clearContentPersistentTasks();
+            technicalPlanStore.clearContentBodyDir();
+            technicalPlanStore.clearDocumentAdjustment();
           }
         },
       });
@@ -1837,6 +2040,15 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
         throw new Error('标书查重任务服务尚未初始化');
       }
       return startManagedTask('duplicate-analysis', payload, duplicateCheckService.runAnalysisTask);
+    },
+    cancelDuplicateAnalysis,
+    async resetDuplicateCheck() {
+      await cancelDuplicateCheckTasks('标书查重已重置，后台任务已取消');
+      return duplicateCheckStore.clearDuplicateCheck();
+    },
+    async saveDuplicateCheckFiles(payload) {
+      await cancelDuplicateCheckTasks('查重文件已变更，后台任务已取消');
+      return duplicateCheckStore.saveFiles(payload);
     },
     startBlindCheck(payload) {
       return startManagedTask('blind-check-run', payload, runBlindCheckTask);
@@ -1903,16 +2115,6 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     startFeasibilityHumanWriting(payload) {
       return startManagedTask('feasibility-human-writing', payload, runFeasibilityHumanWritingTask);
     },
-    confirmOutlineSelection(payload) {
-      const control = activeTaskControls.get('outline-generation');
-      if (!control?.confirmOutlineSelection) throw new Error('当前没有等待确认的一级目录任务');
-      return control.confirmOutlineSelection(payload);
-    },
-    suppressOutlineSelectionAutoConfirmation(payload) {
-      const control = activeTaskControls.get('outline-generation');
-      if (!control?.suppressOutlineSelectionAutoConfirmation) return { success: true };
-      return control.suppressOutlineSelectionAutoConfirmation(payload);
-    },
     confirmBusinessFillReview(payload) {
       const control = activeTaskControls.get('content-generation');
       if (!control) throw new Error('当前没有等待确认的商务模版');
@@ -1926,6 +2128,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     },
     // 商务模版填写完成后编辑字段值；与正文并行不冲突，正文任务运行中时同步任务内存中的状态，避免后续 checkpoint 覆盖。
     async saveBusinessFillReview(payload = {}) {
+      assertDocumentMutationIdle();
       const editor = activeTaskControls.get('content-generation')?.businessFillEditor;
       const state = editor ? editor.getState() : technicalPlanStore.readContentGenerationRuntime()?.business_fill;
       if (state?.phase !== 'completed') throw new Error('商务模版尚未填写完成，暂不能编辑');
@@ -1948,7 +2151,7 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
     // 仅重置正文阶段，保留目录、全局事实和生成配置。
     async resetContentGeneration() {
       // 正文页单独运行的“重新编制”也使用正文会话和运行时，一并取消并等待结束后再清理。
-      await cancelTechnicalPlanTasks('正文生成阶段已重置，后台任务已取消', ['content-generation', 'rule-page-compile']);
+      await cancelTechnicalPlanTasks('正文生成阶段已重置，后台任务已取消', ['content-generation', 'rule-page-compile', 'bid-document-adjustment']);
       technicalPlanStore.updateTechnicalPlanWithoutReload({ invalidateContentGeneration: true });
       return technicalPlanStore.loadTechnicalPlan();
     },
@@ -1969,10 +2172,30 @@ function createTaskService({ templateStore, aiService, agentService, autoConfirm
       });
     },
     importOriginalPlanDocument(filePaths) {
+      assertDocumentMutationIdle();
       return technicalPlanStore.importOriginalPlanDocument(filePaths);
     },
     removeOriginalPlanDocument() {
+      assertDocumentMutationIdle();
       return technicalPlanStore.removeOriginalPlanDocument();
+    },
+    importPricedBoqDocument(filePaths) {
+      assertDocumentMutationIdle();
+      return technicalPlanStore.importPricedBoqDocument(filePaths, {
+        beforeCommit: () => cancelTechnicalPlanTasks(
+          '已标价工程量清单已更新，后台任务已取消',
+          ['content-generation', 'rule-page-compile', 'bid-document-adjustment'],
+        ),
+      });
+    },
+    removePricedBoqDocument() {
+      assertDocumentMutationIdle();
+      return technicalPlanStore.removePricedBoqDocument({
+        beforeCommit: () => cancelTechnicalPlanTasks(
+          '已标价工程量清单已移除，后台任务已取消',
+          ['content-generation', 'rule-page-compile', 'bid-document-adjustment'],
+        ),
+      });
     },
     async resetRejectionCheck() {
       await cancelRejectionCheckTasks('废标项检查已重置，后台任务已取消');
